@@ -74,6 +74,14 @@ priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
 }
 
 
+priv fn attachment_type(path: str) -> str {
+    let ext = path.lower()
+    if ext.ends_with(".png") { return "image/png" }
+    if ext.ends_with(".jpg") || ext.ends_with(".jpeg") { return "image/jpeg" }
+    if ext.ends_with(".webp") { return "image/webp" }
+    ""
+}
+
 priv fn request_body(p: Project, s: Step) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let prompt = std.json.encode(s.prompt)
     let model = std.json.encode(s.model)
@@ -83,12 +91,10 @@ priv fn request_body(p: Project, s: Step) -> str needs { std.sys.Fs } fails { st
         let i = asset_index(p,r.asset)
         if i == p.assets.len() { return "" }
         let path = p.assets[i].path
-        let mime = if path.ends_with(".png") { "image/png" }
-            else if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" }
-            else if path.ends_with(".webp") { "image/webp" }
-            else { return "" }
+        let mime = attachment_type(path)
+        if mime == "" { return "" }
         let size = std.sys.Fs.stat(path)?.len
-        if size > 16000000-total { return "" }
+        if size == 0 || size > 16000000-total { return "" }
         total += size
         let data = std.enc.base64_str(std.sys.Fs.read(path)?,.Standard)
         let block = match s.provider {

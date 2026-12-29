@@ -26,7 +26,13 @@ pub fn check_clip(p: Project, c: Clip) -> str {
     if i == p.assets.len() { return "Import the source first." }
     let limit = p.assets[i].frames
     if limit > 0 && c.offset+c.duration > limit { return "The clip ends after the source." }
-    if c.mask != "" && asset_index(p,c.mask) == p.assets.len() { return "Missing mask." }
+    if !valid_motion(c) { return "Check motion values, easing and increasing key times." }
+    if c.mask != "" {
+        let j = asset_index(p,c.mask)
+        if j == p.assets.len() { return "Missing mask." }
+        if p.assets[j].kind == "audio" || p.assets[i].kind == "audio" { return "Masks require visual layers." }
+        if p.assets[j].frames > 0 && c.offset+c.duration > p.assets[j].frames { return "The clip ends after its mask." }
+    }
     if c.group != "" && !valid(c.group) { return "Invalid group." }
     if c.gain > 1000 || c.opacity > 100 || c.fade_in > c.duration || c.fade_out > c.duration || c.fade_in+c.fade_out > c.duration { return "Check volume, opacity and fade lengths." }
     if c.width > 15360 || c.height > 15360 || (c.width == 0) != (c.height == 0) || c.x < -15360 || c.x > 15360 || c.y < -15360 || c.y > 15360 { return "Invalid clip bounds." }

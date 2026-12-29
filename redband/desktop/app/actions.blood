@@ -60,7 +60,8 @@ priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.En
     let value = s.input.trim()
     let id = s.view.selected.clone()
     let i = clip(s)
-    modal(mut s,"","")
+    s.status = ""
+    if name == "Search" { modal(mut s,"","") }
     match name {
         "New project" => { let _ = apply(mut s,["project.create",value.clone()]) }
         "Prompt" | "Image" | "Google" | "Video" => add_node(mut s,name.lower(),value)
@@ -112,7 +113,15 @@ priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.En
                 let _ = apply(mut s,[op,id.clone(),fields[0].clone(),fields[1].clone()])
             }
         }
-        _ => ()
+        _ => { s.status = "Select the clip again." }
+    }
+    if name == "Search" { return }
+    if s.status == "" || (name == "Export" && s.status.starts_with("Exporting")) || (name == "Confirm" && s.status.starts_with("Confirmed")) {
+        let notice = s.status.clone()
+        modal(mut s,"","")
+        s.status = move notice
+    } else if s.status.starts_with("Revision conflict") {
+        refresh(mut s)
     }
 }
 

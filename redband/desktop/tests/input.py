@@ -100,8 +100,13 @@ try:
     click(670, 270)
     check(lambda: session()["selected"] == "frame", "select generation node")
     key(42)
-    for code in [33, 26, 33, 26, 36]:
+    for code in [33, 26, 33, 26]:
         key(code)
+    rb("asset.title", "LowerThird", "Edited concurrently")
+    key(36)
+    time.sleep(.25)
+    assert nodes()[1]["group"] == "", "Stale edit was committed"
+    key(36)  # Resubmit the preserved draft after reading the conflict.
     check(lambda: nodes()[1]['group'] == 'pepe', 'group and text input')
     key(114)
     check(lambda: session()['selected'] == 'cut', 'keyboard navigation')

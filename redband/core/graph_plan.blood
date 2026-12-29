@@ -103,6 +103,20 @@ priv fn plan(p: Project, target: str, fresh: bool, intent: str, expires: i64) ->
                     return move q }
             }
         }
+        // Preflight every known attachment before approving any earlier step.
+        // Deferred takes are checked again when constructing the HTTP body.
+        let bytes:u64 = 0
+        for r in refs {
+            let index = asset_index(p,r.asset)
+            if index == p.assets.len() { continue }
+            let path = p.assets[index].path
+            let size = std.sys.Fs.stat(path)?.len
+            if attachment_type(path) == "" || size == 0 || size > 16000000-bytes {
+                q.error = "Use PNG, JPEG or WebP references totaling at most 16 MB for ${n.id}."
+                return move q
+            }
+            bytes += size
+        }
         if n.text != "" { texts.push(n.text.clone()) }
         let prompt = std.text.join(texts,"\n")
         if prompt.trim() == "" || prompt.len() > 16000 || refs.len() > 16 || (n.kind == "video" && refs.len() > 1) {

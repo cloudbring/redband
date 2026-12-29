@@ -35,7 +35,8 @@ priv fn publish(p: Project, name: str, plan_only: bool, range: str) -> str
     let file = "cache/plans/$key.json"
     std.sys.Fs.write_atomic(file,plan.doc)?
     // Publishing a long movie must not prevent unrelated preview reads.
-    let lock = std.sys.Fs.lock_path("cache/plans/$name.lock")?
+    std.sys.Fs.make_dir_all("exports")?
+    let lock = std.sys.Fs.lock_path("exports/$name.mp4")?
     defer std.sys.Fs.Lock.release(move lock)
     let path = "exports/$name.mp4"
     let receipt_file = "exports/$name.json"
@@ -53,7 +54,6 @@ priv fn publish(p: Project, name: str, plan_only: bool, range: str) -> str
     if plan_only {
         return "{\"path\":\"$file\",\"frames\":$frames,\"range\":[$start,$end],\"revision\":${p.revision}}"
     }
-    std.sys.Fs.make_dir_all("exports")?
     let tmp = "exports/.$name.part.mp4"
     let output = shot_run(["project","render",file.clone(),"--from","f$start","--to","f$end","-o",tmp.clone(),"--codec","h264","--replace"])?
     if !success(output) { return error(shot_problem(output)) }

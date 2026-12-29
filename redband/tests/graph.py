@@ -46,6 +46,12 @@ def local():
     node("v", "video", "zoom in")
     for source, target in [("p", "a"), ("r", "a"), ("a", "b"), ("b", "v")]:
         rb("node.connect", source, target)
+    sp.check_call(["ffmpeg", "-v", "error", "-i", "../ref.png", "bad.bmp"])
+    rb("asset.ingest", "bmp", "bad.bmp")
+    node("badref", "reference", "bmp")
+    rb("node.connect", "badref", "b")
+    rb("node.quote", "v", fail=True)
+    rb("node.disconnect", "badref", "b")
     rb("node.connect", "b", "a", fail=True)
     rb("node.connect", "a", "v", fail=True)
     env["REDBAND_PRETEND"] = ""

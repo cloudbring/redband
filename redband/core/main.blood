@@ -151,12 +151,13 @@ pub fn dispatch(args: Vec<str>) -> str
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let a = std.os.args()
-        if a.len() == 2 && a[0] == "batch.file" {
-            let text = std.sys.Fs.read_text(a[1])?
-            a[0] = "batch"
-            a[1] = move text
+        let first:u64 = if a.len() >= 3 && a[0] == "--revision" { 2 } else { 0 }
+        if a.len() == first+2 && a[first] == "batch.file" {
+            let text = std.sys.Fs.read_text(a[first+1])?
+            a[first] = "batch"
+            a[first+1] = move text
         }
-        let raw = a.len() >= 3 && a[a.len()-1] == "--raw" && (a[0] == "render" || a[0] == "resource.get")
+        let raw = a.len() >= first+3 && a[a.len()-1] == "--raw" && (a[first] == "render" || a[first] == "resource.get")
         if raw { let _ = a.pop() ?? "" }
         if !a.is_empty() && is_transport(a[0]) { return transport(a)? }
         let res = dispatch(a) ?? error("Command failed. Check files, permissions and installed tools.")

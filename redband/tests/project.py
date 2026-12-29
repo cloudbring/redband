@@ -29,7 +29,10 @@ def exercise():
         sp.check_call(['ffmpeg','-v','error','-nostdin',*args,name])
     rows = [['asset.ingest',name.split('.')[0],name] for name in ['cam.mp4','dialogue.wav','art.png']]
     Path("imports.json").write_text(json.dumps(rows))
-    call("batch.file","imports.json")
+    call("--revision","0","batch.file","imports.json")
+    call("--revision","0","batch.file","imports.json",fail=True)
+    for invalid in [{"mask":"dialogue"},{"mask":"cam","offset":91},{"motion":[{"at":4},{"at":3}]}]:
+        call("clip.put",json.dumps(dict(id="broken",src="art",track=1,at=0,duration=12,**invalid)),fail=True)
     call("--revision","0","asset.title","test","Wrong revision",fail=True)
     call("batch",json.dumps([["clip.add","intro","cam","0","0","32"],["clip.split","intro","37","bad"]]),fail=True)
     state = call("project.get")

@@ -140,7 +140,6 @@ priv fn shot_plan(p: Project, frame: u64, scope: str, movie: bool, stop: u64) ->
         if !movie && (frame < c.at || frame >= c.at + c.duration) { continue }
         let msg = check_clip(p,c)
         if msg != "" { return ShotPlan { problem:msg } }
-        if !valid_motion(c) { return ShotPlan { problem:"Check motion values, easing and increasing key times." } }
         let asset = p.assets[asset_index(p,c.src)]
         if asset.kind == "audio" && (!movie || c.gain == 0) { continue }
         for id in [c.src.clone(),c.mask.clone()] {
