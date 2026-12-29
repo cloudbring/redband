@@ -2,7 +2,7 @@
 
 [Results and release decision](../docs/redband/phase0.md) · [Plan](../docs/redband/README.md) · [Milestone](https://github.com/cloudbring/redband/milestone/1)
 
-This is a disposable feasibility experiment for a fixed 320×180, 24 fps cut. New application code is Blood. Python, shell and Node drive offline fixtures and check the results. Fil remains unchanged. Keep each run in a new private directory. The probes write files, replace exports and operate only on this trusted fixture.
+This is a disposable feasibility experiment for a fixed 320×180, 24 fps cut. New application code is Blood. Python, shell and Node drive offline fixtures and check the results. An optional Swift test driver exercises the macOS picker through Accessibility. Fil remains unchanged. Keep each run in a new private directory. The probes write files, replace exports and operate only on this trusted fixture.
 
 ## Build
 
@@ -35,7 +35,19 @@ The HTTPS fixture uses port 18443 on loopback, creates a fresh certificate in a 
 
 ## Play and pick
 
-In the project directory run `../play`. It plays the decoded movie in a native SDL2 window, seeks from six seconds to frame 12, resumes and exits at the end. Pass `manual` to skip the scripted seek. Left and right seek by one second. Run `GTK_USE_PORTAL=1 ../native-probe pick` on Linux or `../native-probe pick` on macOS and choose the project's `card.png`. These are interactive checks. Without a desktop the engine works independently. The headless tests can still require a graphics backend for Bloodshot.
+From the project directory, run the following on a machine with a display and audio output.
+
+```sh
+python3 "$tests/playback.py"
+```
+
+The native SDL2 window plays the decoded movie, seeks from six seconds to frame 12, resumes and exits at the end. The test requires the scripted seek, no drops or stalls, and at most one frame of queue lag. The player reports the wait for the first silent audio buffer as `prime_us` and times the seek through presentation as `seek_us`. Run `../play manual` to skip the scripted seek. Left and right seek by one second.
+
+For a hardware run on Linux, select the intended device before starting the player. For example, use `SDL_AUDIODRIVER=alsa AUDIODEV=plughw:1,0 python3 "$tests/playback.py"` if card 1, device 0 is the correct output. Check `/proc/asound/card1/pcm0p/sub0/status` during playback for a running stream and advancing hardware pointer. A virtual sink can test startup separately.
+
+Choose the project's `card.png` using `GTK_USE_PORTAL=1 ../native-probe pick` on Linux or `../native-probe pick` on macOS. On an unlocked Mac with Accessibility already available, `swift "$tests/picker.swift"` launches the same probe, selects the file and presses Open. The test driver requires an English panel already in list view. It only targets the child process it launches. The Blood probe checks the chosen path and file bytes in both manual and automated runs on macOS.
+
+The engine works independently without a desktop. Bloodshot can still require a graphics backend for headless tests.
 
 ## Inspect
 
