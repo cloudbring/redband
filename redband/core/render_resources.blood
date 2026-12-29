@@ -1,0 +1,51 @@
+namespace rb
+
+priv fn frame_details(p: Project, scope: str) -> str {
+    let base = "redband://project/${p.id}/revisions/${p.revision}"
+    let parts = scope.split(":")
+    if parts.len() == 2 {
+        match parts[0] {
+            "node" => { return "$base/nodes/${parts[1]}" }
+            "asset" => { return "$base/assets/${parts[1]}" }
+            "mask" | "layer" => { return "$base/clips/${parts[1]}" }
+            _ => {}
+        }
+    }
+    "$base/canvases/main"
+}
+
+priv fn describe_item(p: Project, kind: str, id: str) -> str {
+    if !valid(id) { return error("Invalid resource ID.") }
+    let base = "redband://project/${p.id}/revisions/${p.revision}"
+    let links: Vec<str> = []
+    let body = std.text.Builder.new()
+    if kind == "assets" {
+        let i = asset_index(p,id)
+        if i >= p.assets.len() { return error("Unknown asset.") }
+        body.push_str(std.json.encode(p.assets[i].clone()))
+        for n in p.nodes { if n.takes.contains(id) { links.push("$base/nodes/${n.id}") } }
+    } else if kind == "nodes" {
+        for n in p.nodes {
+            if n.id != id { continue }
+            body.push_str(std.json.encode(n.clone()))
+            for input in n.inputs { links.push("$base/nodes/$input") }
+            if n.kind == "reference" { links.push("$base/assets/${n.text}") }
+            for take in n.takes { links.push("$base/assets/$take") }
+        }
+    } else if kind == "clips" {
+        let i = clip_index(p,id)
+        if i >= p.clips.len() { return error("Unknown clip.") }
+        let c = p.clips[i]
+        body.push_str(std.json.encode(c.clone()))
+        links.push("$base/assets/${c.src}")
+        if c.mask != "" { links.push("$base/assets/${c.mask}") }
+        if c.node != "" { links.push("$base/nodes/${c.node}") }
+    } else if kind == "canvases" && id == "main" {
+        body.push_str("{\"size\":[${p.width},${p.height}],\"rate\":[${p.rate},${p.denominator}]}")
+        for n in p.nodes { links.push("$base/nodes/${n.id}") }
+        for c in p.clips { links.push("$base/clips/${c.id}") }
+    }
+    if body.is_empty() { return error("Unknown project resource.") }
+    let data = body.to_str()
+    "{\"version\":1,\"uri\":\"$base/$kind/$id\",\"item\":$data,\"links\":${std.json.encode(links)}}"
+}

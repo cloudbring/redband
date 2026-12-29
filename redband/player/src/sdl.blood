@@ -1,0 +1,46 @@
+namespace player
+
+// SDL2 queue mode, signed 16-bit stereo at 48 kHz. LP64 only.
+@repr(C)
+@derive(Copy)
+priv struct Audio {
+    rate: i32, format: u16, channels: u8, silence: u8,
+    samples: u16, padding: u16, size: u32, callback: u64, data: u64
+}
+
+priv extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn error() -> std.ffi.CStr = "SDL_GetError"
+    fn quit() = "SDL_Quit"
+    fn window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow"
+    fn destroy(w: u64) = "SDL_DestroyWindow"
+    fn renderer(w: u64, index: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
+    fn destroy_renderer(r: u64) = "SDL_DestroyRenderer"
+    fn destroy_texture(t: u64) = "SDL_DestroyTexture"
+    fn texture(r: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
+    fn update(t: u64, rect: u64, @ptr pixels: [u8], pitch: i32) -> i32 = "SDL_UpdateTexture"
+    fn copy(r: u64, t: u64, src: u64, dst: u64) -> i32 = "SDL_RenderCopy"
+    fn present(r: u64) = "SDL_RenderPresent"
+    fn poll(@ptr mut event: [u64]) -> i32 = "SDL_PollEvent"
+    fn open(device: u64, capture: i32, desired: Audio, obtained: u64, flags: i32) -> u32 = "SDL_OpenAudioDevice"
+    fn close(id: u32) = "SDL_CloseAudioDevice"
+    fn queue(id: u32, @ptr bytes: [u8], count: u32) -> i32 = "SDL_QueueAudio"
+    fn left(id: u32) -> u32 = "SDL_GetQueuedAudioSize"
+    fn pause(id: u32, paused: i32) = "SDL_PauseAudioDevice"
+    fn clear(id: u32) = "SDL_ClearQueuedAudio"
+    fn delay(ms: u32) = "SDL_Delay"
+}
+
+// Opening a device does not mean its sink has started. Consume one silent
+// period before presenting frame zero. Keep this latency visible separately.
+priv fn prime(id: u32) -> bool needs { Sdl, std.sys.Clock } {
+    let silence: [u8; 2048] = [0; 2048]
+    if Sdl.queue(id, silence, 2048) != 0 { return false }
+    Sdl.pause(id, 0)
+    let start = std.sys.Clock.now()
+    while Sdl.left(id) != 0 {
+        if std.sys.Clock.now() - start > 3000000000 { return false }
+        Sdl.delay(1)
+    }
+    true
+}

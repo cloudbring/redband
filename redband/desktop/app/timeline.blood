@@ -1,0 +1,123 @@
+namespace desk
+
+priv fn baseline(s: State) -> i64 { s.h - 272 }
+
+priv fn position(s: State, frame: u64) -> i64 {
+    126 + (frame.to_i64() - s.origin.to_i64()) * s.scale.to_i64()
+}
+
+priv fn frame_at(s: State, x: i64) -> u64 {
+    let f = s.origin.to_i64() + (x-126)/s.scale.to_i64()
+    if f < 0 { 0 } else if f > 100000000 { 100000000 } else { f.to_u64() }
+}
+
+priv fn seek(mut s: State, frame: u64) {
+    if frame > 100000000 { return }
+    if frame != s.view.frame { s.image = "" }
+    s.view.frame = frame
+    if position(s,frame) >= s.w-20 || frame < s.origin {
+        let half = (s.w-146).to_u64()/s.scale/2
+        s.origin = if frame > half { frame-half } else { 0 }
+    }
+}
+
+priv fn inspector(c: u64, mut s: State, top: i64) needs { Native } {
+    let x = s.w-283
+    label(c,x,77,240,"Inspector",FG,15,true)
+    let i = clip(s)
+    if i == s.p.clips.len() {
+        label(c,x,121,240,"Select a clip to edit it.",QUIET)
+        label(c,x,166,240,"${s.p.width} × ${s.p.height}   ·   ${s.p.rate}/${s.p.denominator} fps",SOFT)
+    } else {
+        let item = s.p.clips[i].clone()
+        label(c,x,107,246,"${item.id}    /    ${item.src}",ACCENT)
+        label(c,x,135,246,"Start   ${item.at}     Length   ${item.duration} fr",SOFT)
+        label(c,x,160,246,"Offset   ${item.offset}     Track   ${item.track}",SOFT)
+        button(c,mut s,"Trim",x,192,116,"Trim")
+        button(c,mut s,"Move",x+121,192,116,"Move")
+        button(c,mut s,"Volume",x,230,116,"Gain ${item.gain}%")
+        button(c,mut s,"Fades",x+121,230,116,"Fades")
+        button(c,mut s,"Group",x,268,116,"Group")
+        button(c,mut s,"Remove",x+121,268,116,"Remove")
+        if top > 348 {
+            label(c,x,314,250,"Fade    ${item.fade_in} in    ${item.fade_out} out",QUIET)
+        }
+    }
+}
+
+priv fn tracks(c: u64, mut s: State, top: i64) needs { Native } {
+    box(c,8,top,s.w-16,264,FACE,10)
+    let x: i64 = 24
+    for name in ["Split","Ripple","Snap","Earlier","Later","Zoom −","Zoom +"] {
+        button(c,mut s,name,x,top+9,75,name)
+        x += 80
+    }
+    label(c,s.w-266,top+16,234,"Frame ${s.view.frame}    ·    Track ${s.track}",FG,13,true)
+    box(c,8,top+48,s.w-16,1,HOVER)
+    target(mut s,"ruler",126,top+49,s.w-138,29)
+    let step = (96/s.scale)
+    let frame = s.origin
+    while position(s,frame) < s.w-18 {
+        label(c,position(s,frame),top+55,75,"$frame",QUIET,11)
+        box(c,position(s,frame),top+72,1,177,HOVER)
+        frame += step
+    }
+    let base = s.track/4*4
+    for n in 0..4 {
+        let row = top+78+n.to_i64()*44
+        let track = base+n
+        button(c,mut s,"track $track",20,row+4,96,"Track $track",if track == s.track { HOVER } else { FACE })
+        box(c,18,row+40,s.w-36,1,HOVER)
+    }
+    for i in 0..s.p.clips.len() {
+        let item = s.p.clips[i].clone()
+        if item.track < base || item.track >= base+4 { continue }
+        let row = top+80+(item.track-base).to_i64()*44
+        let start = position(s,item.at)
+        let end = position(s,item.at+item.duration)
+        if end <= 126 || start >= s.w-15 { continue }
+        let left = if start < 126 { 126 } else { start }
+        let right = if end > s.w-15 { s.w-15 } else { end }
+        let w = right-left
+        let name = "clip ${item.id}"
+        target(mut s,name,left,row,w,35)
+        let shade = if item.track%2 == 0 { 0x35466c } else { 0x364d4c }
+        box(c,left,row,w,35,if s.view.selected == item.id || s.focus == name { ACCENT } else if s.hover == name { QUIET } else { EDGE },6)
+        box(c,left+1,row+1,w-2,33,shade,5)
+        label(c,left+8,row+8,w-16,item.src,FG,12,true)
+        if w > 26 { target(mut s,"end ${item.id}",right-7,row,7,35) }
+    }
+    let cursor = position(s,s.view.frame)
+    if cursor >= 126 && cursor < s.w-15 {
+        box(c,cursor,top+70,2,185,PINK)
+        box(c,cursor-4,top+66,10,10,PINK,3)
+    }
+}
+
+priv fn video(c: u64, mut s: State) needs { Native } {
+    let top = baseline(s)
+    button(c,mut s,"go Canvas",10,11,100,"‹   Canvas")
+    label(c,126,18,s.w-518,s.p.id,FG,14,true)
+    button(c,mut s,"undo",s.w-292,11,62,"Undo")
+    button(c,mut s,"redo",s.w-224,11,60,"Redo")
+    button(c,mut s,"Export",s.w-156,11,144,"Export video   ↗",FG)
+    box(c,8,54,248,top-64,FACE,10)
+    label(c,25,76,96,"Media",FG,15,true)
+    button(c,mut s,"Import",145,68,90,"+ Import")
+    button(c,mut s,"Title",24,113,210,"+ Add title",HOVER)
+    media(c,mut s,24,155,210,top-20)
+    box(c,266,54,s.w-576,top-115,FACE,10)
+    let w = s.w-600
+    let h = top-140
+    box(c,278,66,w,h,0)
+    if !picture(c,s.image,278,66,w,h) {
+        label(c,296,81,w-38,"Use Preview to render this frame.",QUIET)
+    }
+    button(c,mut s,"prev",266,top-50,34,"‹")
+    button(c,mut s,"next",305,top-50,34,"›")
+    button(c,mut s,"Preview",344,top-50,82,"Preview")
+    button(c,mut s,"Play",432,top-50,104,"Play export")
+    box(c,s.w-300,54,292,top-64,FACE,10)
+    inspector(c,mut s,top)
+    tracks(c,mut s,top)
+}

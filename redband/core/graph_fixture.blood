@@ -1,0 +1,25 @@
+namespace rb
+priv fn dispatch_provider(p: Project, s: Step, mut task: str, polling: bool, mut billed: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    if provider_mode() == "loopback" || provider_mode() == "personal" { return provider_https(p,s,mut task,polling,mut billed)? }
+    if provider_mode() != "pretend" { return "failed" }
+    if s.provider == "kling" && !polling {
+        task = s.take.clone()
+        return "pending"
+    }
+    if s.take.len() != 69 || !valid(s.take) { return "failed" }
+    let color = s.take[5..11]
+    let args: Vec<str> = ["-nostdin","-loglevel","error","-y","-f","lavfi","-i","color=0x$color:s=1024x1024:d=1"]
+    if s.provider == "kling" {
+        args[7] = "testsrc2=duration=5:size=1280x720:rate=24"
+        args.push("-c:v")
+        args.push("libx264")
+        args.push("-preset")
+        args.push("ultrafast")
+    } else {
+        args.push("-frames:v")
+        args.push("1")
+    }
+    args.push(stage(s))
+    if success(run("ffmpeg",args)?) { "ready" } else { "failed" }
+}

@@ -1,0 +1,99 @@
+namespace rb
+
+// Section renders are immutable. Changing one illustration only invalidates
+// sections using it. Keep a continuous dialogue master across section joins.
+priv fn part_frames(path: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let probe = run("ffprobe",["-v","error","-select_streams","v:0","-show_entries","stream=nb_frames","-of","csv=p=0",path.clone()])?
+    if !success(probe) { return 0 }
+    number(probe.stdout.trim())
+}
+
+priv fn produce_part(plan: ShotPlan, start: u64, end: u64, key: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let file = "cache/reels/$key.json"
+    let path = "cache/reels/$key.mp4"
+    let receipt = "cache/reels/$key.check"
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(path)? && (std.sys.Fs.read_text(receipt) ?? "") == file_hash(path)? {
+        return "{\"path\":\"$path\",\"cached\":true}"
+    }
+    std.sys.Fs.write_atomic(file,plan.doc)?
+    let tmp = "cache/reels/$key.part.mp4"
+    let check = run(shot_binary(),["project","validate",file.clone(),"--preflight"])?
+    if !success(check) { return error(shot_problem(check)) }
+    let args: Vec<str> = ["project","render",file.clone(),"--from","f$start","--to","f$end","--no-audio","-o",tmp.clone(),"--replace","--codec"]
+    if std.os.target_os() == 1 {
+        args.append_cloned(["h264_videotoolbox","--video-mbps","32"])
+    } else { args.push("h264") }
+    let result = shot_run(args)?
+    if !success(result) { return error(shot_problem(result)) }
+    if part_frames(tmp)? != end-start { return error("Incorrect section duration.") }
+    let hash = file_hash(tmp)?
+    std.sys.Fs.rename(tmp,path)?
+    std.sys.Fs.write_atomic(receipt,hash)?
+    "{\"path\":\"$path\",\"cached\":false,\"range\":[$start,$end]}"
+}
+
+priv fn reel(p: Project, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() != 3 || number(args[1]) == 0 || number(args[1]) > 1000000 { return error("Use reel.part FRAMES INDEX or reel.finish FRAMES NAME.") }
+    let span = number(args[1])
+    let finish = args[0] == "reel.finish"
+    let name = args[2]
+    if finish && !valid(name) { return error("Choose a simple export name.") }
+    let total:u64 = 0
+    let sound = ""
+    let length:u64 = 0
+    for c in p.clips {
+        let msg = check_clip(p,c)
+        if msg != "" { return error(msg) }
+        if total < c.at+c.duration { total = c.at+c.duration }
+        let item = p.assets[asset_index(p,c.src)]
+        if item.audio && c.gain > 0 {
+            if sound != "" || c.at != 0 || c.offset != 0 || c.gain != 100 || c.fade_in != 0 || c.fade_out != 0 || item.kind != "audio" || shot_media(p,item) == "" {
+                return error("For section export, supply a single continuous audio mix. Use export for multitrack sound.")
+            }
+            length = c.duration
+            sound = item.path.clone()
+        }
+    }
+    if sound == "" || length != total { return error("The audio mix must span the edit.") }
+    let count = (total+span-1)/span
+    if count > 4096 || (!finish && number(name) >= count) { return error("Check section size and zero-based index.") }
+    std.sys.Fs.make_dir_all("cache/reels")?
+    let list = std.bytes.Bytes.new()
+    list.push_str("ffconcat version 1.0\n")
+    let keys: Vec<str> = []
+    for i in 0..count {
+        if !finish && i != number(name) { continue }
+        let start = i*span
+        let end = if start+span < total { start+span } else { total }
+        let plan = shot_plan(p,start,"all",true,end)
+        if plan.problem != "" { return error(plan.problem) }
+        let key = digest("shot-c5612c0-v1/${std.os.target_os()}/$start/$end/${plan.doc}")
+        if !finish { return produce_part(plan,start,end,key)? }
+        let checksum = std.sys.Fs.read_text("cache/reels/$key.check") ?? ""
+        if checksum.len() != 64 || (file_hash("cache/reels/$key.mp4") ?? "") != checksum { return error("Render section $i before finishing.") }
+        let us0 = start*p.denominator*1000000/p.rate
+        let us1 = end*p.denominator*1000000/p.rate
+        let duration = (us1-us0).to_f64()/1000000.0
+        list.push_str("file $key.mp4\nduration $duration\n")
+        keys.push(key.clone())
+    }
+    let list_path = "cache/reels/${p.revision}-$span.ffconcat"
+    std.sys.Fs.write_atomic(list_path,list)?
+    let tmp = "exports/.$name.part.mp4"
+    let path = "exports/$name.mp4"
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let run_time = total.to_f64()*p.denominator.to_f64()/p.rate.to_f64()
+    let movie = run("ffmpeg",["-nostdin","-v","error","-xerror","-y","-f","concat","-i",list_path.clone(),"-i",sound.clone(),"-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","192k","-ar","48000","-t","$run_time","-video_track_timescale","${p.rate*1000}",tmp.clone()])?
+    if !success(movie) { return error(movie.stderr) }
+    if part_frames(tmp)? != total { return error("The joined edit has the wrong frame count.") }
+    let hash = file_hash(tmp)?
+    let receipt = "{\"version\":1,\"path\":\"$path\",\"revision\":${p.revision},\"frames\":$total,\"audio\":\"$sound\",\"sections\":${std.json.encode(keys)},\"blake3\":\"$hash\"}"
+    std.sys.Fs.rename(tmp,path)?
+    std.sys.Fs.write_atomic("exports/$name.json",receipt)?
+    receipt
+}

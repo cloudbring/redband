@@ -1,0 +1,87 @@
+namespace rb
+
+// Keep local authority out of portable projects, even when two copies have the same ID.
+priv struct Endpoint {
+    dir: str
+    project: str
+}
+
+priv fn endpoint() -> Endpoint needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = std.sys.Fs.resolve(".")?
+    let text = std.sys.Fs.read_text("project.json")?
+    let json = std.json.Cursor.new(text)
+    let project = json.str_or("id","") ?? ""
+    if !valid(project) || !home.starts_with("/") {
+        fail std.sys.IoError { kind:.Invalid, path:"Check HOME and project.json" }
+    }
+    let hash = digest("$root/$project")
+    let base = "$home/.redband"
+    let dir = "$base/${hash[0..24]}"
+    for path in [base.clone(),dir.clone()] {
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path,448)? }
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .Dir || info.mode & 511 != 448 {
+            fail std.sys.IoError { kind:.Denied, path:path.clone() }
+        }
+    }
+    Endpoint { dir, project }
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(n) ?? { fail std.sys.IoError { kind:.Other { code:1 }, path:"random" } }
+    std.enc.hex_str(bytes)
+}
+
+priv fn audit(ep: Endpoint, actor: str, action: str, decision: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open("${ep.dir}/audit.jsonl",.Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    let time = std.sys.Clock.wall().ns
+    let line = "{\"ns\":$time,\"actor\":${std.json.encode(actor)},\"action\":${std.json.encode(action)},\"decision\":${std.json.encode(decision)}}\n"
+    std.sys.Fs.write_all(file,line)?
+}
+
+priv fn grants(ep: Endpoint, a: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    if a.len() == 2 && a[0] == "grant" {
+        let rights = a[1].split(",")
+        for right in rights {
+            if right.starts_with("session=") && valid(right[8..right.len()]) { continue }
+            if right != "read" && right != "edit" && right != "files" && right != "export" {
+                std.sys.Stdio.eprintln("Use read with optional edit, files, export and session=ID rights.")
+                return 2
+            }
+        }
+        if !rights.contains("read") {
+            std.sys.Stdio.eprintln("Include read in the grant.")
+            return 2
+        }
+        let token = random_hex(32)?
+        let id = digest(token)
+        audit(ep,id,"grant",a[1])?
+        std.sys.Fs.write_durable("${ep.dir}/grant-$id",std.json.encode(rights),.Stable)?
+        let path = std.json.encode("${ep.dir}/engine.sock")
+        std.sys.Stdio.write_out("{\"id\":\"$id\",\"token\":\"$token\",\"project\":\"${ep.project}\",\"socket\":$path}\n")?
+        return 0
+    }
+    if a.len() == 2 && a[0] == "revoke" && a[1].len() == 64 && valid(a[1]) {
+        let path = "${ep.dir}/grant-${a[1]}"
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln("No such grant. Use the grant ID in its project.")
+            return 2
+        }
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ep.dir))?
+        audit(ep,a[1],"revoke","revoked")?
+        std.sys.Stdio.write_out("{\"revoked\":true}\n")?
+        return 0
+    }
+    std.sys.Stdio.eprintln("Use grant read[,edit,files,export,session=ID] or revoke GRANT_ID.")
+    2
+}
+
+priv fn authorize(ep: Endpoint, actor: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${ep.dir}/grant-$actor") ?? { return [] }
+    std.json.decode<Vec<str>>(raw) ?? []
+}

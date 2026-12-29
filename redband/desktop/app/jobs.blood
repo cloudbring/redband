@@ -1,0 +1,60 @@
+namespace desk
+
+// Rendering can take minutes. Keep one long-running process per window,
+// retaining the revision and playhead at submission for stale-frame checks.
+priv fn schedule(mut s: State, args: Vec<str>) {
+    if !s.pending.is_empty() {
+        s.status = "Wait for the current render or player to finish."
+        return
+    }
+    s.pending = args.clone()
+    s.revision = s.p.revision
+    s.requested = s.view.frame
+    s.status = match args[0] {
+        "export" => "Exporting revision ${s.revision}…"
+        "play" => "Playing the exported video…"
+        _ => "Rendering frame ${s.requested}…"
+    }
+}
+
+priv fn launch(s: State, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let play = s.pending[0] == "play"
+    let args: Vec<str> = []
+    if play { args.push(s.movie.clone()) }
+    else {
+        args.push("--revision")
+        args.push("${s.revision}")
+        for arg in s.pending { args.push(arg.clone()) }
+    }
+    let cmd = std.sys.Command {
+        program:if play { s.pending[1].clone() } else { s.bin.clone() }
+        args:move args
+        cwd:"."
+        stdout:.File { path:path.clone(),append:false }
+        stderr:.MergeStdout
+        timeout_ns:86400000000000
+    }
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Null, stdout:.File { path:path.clone(),append:false }, stderr:.MergeStdout, own_group:true, reset_sigpipe:true
+    })?
+}
+
+priv fn finish(mut s: State, path: str, ok: bool) needs { std.sys.Fs } {
+    let op = s.pending[0].clone()
+    s.pending.clear()
+    s.status = ""
+    if op == "play" {
+        if !ok { s.status = "Cannot play this export. Check the player and audio device." }
+        return
+    }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    let result = std.json.decode<Result>(raw) ?? Result { error:"No render receipt. Check Bloodshot and media paths." }
+    if result.error != "" { s.status = result.error.clone() }
+    else if !ok || result.path == "" { s.status = "Render failed. Check the media and try again." }
+    else if op == "export" {
+        s.movie = result.path.clone()
+        s.status = "Saved ${s.movie}"
+    } else if s.revision == s.p.revision && s.requested == s.view.frame {
+        s.image = result.path.clone()
+    }
+}

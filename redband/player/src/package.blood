@@ -1,0 +1,10 @@
+Package {
+    name: "player"
+    caps: [.Fs, .Process, .Stdio, .Clock, .Env]
+    ffi: .Some { value: Ffi {
+        symbols: ["SDL_*"]
+        linux: Link { libs: ["SDL2"] }
+        macos: Link { libs: ["SDL2"], ld_flags: ["-L/opt/homebrew/lib"] }
+    } }
+    batches: [Batch { name: "player", include: ["src/*.blood"] }]
+}

@@ -1,0 +1,91 @@
+namespace rb
+
+// Select a transport before planning. A pretend invocation never consults
+// Keychain or Secret Service, even when both variables are present.
+priv fn provider_mode() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("REDBAND_PRETEND") is .Some(value) {
+        return match value {
+            "1" => "pretend"
+            "https" => "loopback"
+            _ => "disabled"
+        }
+    }
+    if (std.os.env("REDBAND_PERSONAL") ?? "") == "1" { "personal" } else { "disabled" }
+}
+
+priv fn key_file(root: str, provider: str) -> str needs { std.sys.Fs } {
+    if !root.starts_with("/") { return "" }
+    let path = "$root/$provider.key"
+    let st = std.sys.Fs.lstat(path) ?? { return "" }
+    if st.len == 0 || st.len > 1024 || (st.mode & 63) != 0 { return "" }
+    if !(st.kind is .File) { return "" }
+    let project = std.sys.Fs.resolve(".") ?? { return "" }
+    let real = std.sys.Fs.resolve(path) ?? { return "" }
+    if real.starts_with("$project/") { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn key_store(provider: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let root = std.os.env("REDBAND_CREDENTIAL_DIR") ?? ""
+    if root != "" { return key_file(root,provider) }
+    let apple = std.sys.Fs.exists("/usr/bin/security") ?? false
+    let program = if apple { "/usr/bin/security" } else { "/usr/bin/secret-tool" }
+    let args: Vec<str> = if apple {
+        ["find-generic-password","-s","com.cloudbring.redband","-a",provider.clone(),"-w"]
+    } else {
+        ["lookup","application","com.cloudbring.redband","provider",provider.clone()]
+    }
+    let result = std.sys.Process.run_status(std.sys.Command {
+        program:program.clone(),args:move args,cwd:"/",stdout:.Capture,stderr:.Null,timeout_ns:15000000000
+    }) ?? { return "" }
+    if success(result) { result.stdout.clone() } else { "" }
+}
+
+// Only the broker can access plaintext. The key travels over an anonymous
+// stdin pipe, never through argv or a file in the project.
+priv fn credential(mode: str, provider: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if provider != "openai" && provider != "google" && provider != "kling" { return "" }
+    let raw = match mode {
+        "loopback" => key_file(std.os.env("REDBAND_FIXTURES") ?? "",provider)
+        "personal" => key_store(provider)
+        _ => { return "" }
+    }
+    let key = raw.trim()
+    if key.is_empty() || key.len() > 1024 { return "" }
+    for b in std.bytes.of_str(key) { if b < 33 || b > 126 { return "" } }
+    if provider == "google" { "x-goog-api-key: $key\n" } else { "Authorization: Bearer $key\n" }
+}
+
+priv fn broker_ready(mode: str, provider: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    mode == "pretend" || credential(mode,provider) != ""
+}
+
+priv fn send_request(cmd: std.sys.Command, mode: str, provider: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let header = credential(mode,provider)
+    if header == "" { return "" }
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(header) ?? { child.abort()
+        return "" }
+    let result = child.close()?
+    if success(result) { result.stdout.clone() } else { "" }
+}
+
+// Fil's pricing model for a single 1024-square, low-quality OpenAI image,
+// 1K Google output with medium thinking, or 5 seconds of silent Kling 720p.
+// Microdollars rounded up once at the boundary, never floating-point cents.
+priv fn estimated_hold(provider: str, refs: u64, prompt_bytes: u64) -> u64 {
+    let usd_micro = match provider {
+        "openai" => 1220*30 + std.num.max(prompt_bytes,1000)*5 + refs*1500*8
+        "google" => 1120*30 + 1500*75/10 + (std.num.max(prompt_bytes,500)+refs*1120)*15/10
+        _ => 5*84000
+    }
+    (usd_micro+9999)/10000
+}
+
+test "route holds are whole cents and grow with references" {
+    assert(estimated_hold("openai",0,5) == 5)
+    assert(estimated_hold("openai",1,5) == 6)
+    assert(estimated_hold("google",1,5) == 5)
+    assert(estimated_hold("kling",1,5) == 42)
+}

@@ -1,0 +1,199 @@
+namespace desk
+
+@derive(std.Json)
+priv struct Session {
+    screen: str = "Home"
+    selected: str = ""
+    frame: u64 = 0
+    zoom: u64 = 100
+}
+
+@derive(std.Json)
+priv struct Ref {
+    asset: str
+    hash: str
+}
+
+@derive(std.Json)
+priv struct Estimate {
+    node: str
+    model: str
+    settings: str
+    prompt: str
+    cached: bool
+    inputs: Vec<Ref>
+    max_cents: u64
+}
+
+@derive(std.Json)
+priv struct Result {
+    error: str = ""
+    path: str = ""
+    id: str = ""
+    steps: Vec<Estimate> = []
+    transport: str = ""
+    max_cents: u64 = 0
+}
+
+priv struct Hit {
+    name: str
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+}
+
+priv struct State {
+    bin: str
+    p: Project
+    view: Session = Session {}
+    saved: str = ""
+    hits: Vec<Hit> = []
+    w: i64 = 1280
+    h: i64 = 800
+    focus: str = ""
+    hover: str = ""
+    modal: str = ""
+    input: str = ""
+    opening_key: u32 = 0
+    status: str = ""
+    image: str = ""
+    wire: str = ""
+    drag: str = ""
+    mx: i64 = 0
+    my: i64 = 0
+    dx: i64 = 0
+    dy: i64 = 0
+    pan_x: i64 = 35
+    pan_y: i64 = 75
+    scroll: i64 = 0
+    pending: Vec<str> = []
+    requested: u64 = 0
+    revision: u64 = 0
+    movie: str = ""
+    track: u64 = 0
+    scale: u64 = 2
+    origin: u64 = 0
+    quote: str = ""
+    cents: u64 = 0
+    details: Vec<str> = []
+    cursor: u64 = 0
+    all: bool = false
+    pretend: bool = false
+}
+
+priv fn selected(s: State) -> u64 {
+    for i in 0..s.p.nodes.len() { if s.p.nodes[i].id == s.view.selected { return i } }
+    s.p.nodes.len()
+}
+
+priv fn clip(s: State) -> u64 {
+    for i in 0..s.p.clips.len() { if s.p.clips[i].id == s.view.selected { return i } }
+    s.p.clips.len()
+}
+
+priv fn hit(s: State, x: i64, y: i64) -> str {
+    let i = s.hits.len()
+    while i > 0 {
+        i -= 1
+        let b = s.hits[i]
+        if x >= b.x && x < b.x+b.w && y >= b.y && y < b.y+b.h { return b.name.clone() }
+    }
+    ""
+}
+
+priv fn move_focus(mut s: State, back: bool) {
+    let n = s.hits.len()
+    if n == 0 { return }
+    let index = if back { n-1 } else { 0 }
+    for i in 0..n {
+        if s.hits[i].name == s.focus {
+            index = if back { (i+n-1)%n } else { (i+1)%n }
+            break
+        }
+    }
+    s.focus = s.hits[index].name.clone()
+}
+
+priv fn command(bin: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(std.sys.Command {
+        program: bin.clone(), args: args.clone(), cwd: ".",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 86400000000000
+    }) ?? { return "{\"error\":\"Could not start the engine. Check REDBAND_BIN.\"}" }
+    if !out.stdout.trim().is_empty() { return out.stdout.clone() }
+    if !out.stderr.trim().is_empty() { return out.stderr.clone() }
+    "{\"error\":\"The engine returned no result. Check the project folder.\"}"
+}
+
+priv fn refresh(mut s: State) needs { std.sys.Process } {
+    let data = command(s.bin,["project.get"])
+    let p = std.json.decode<Project>(data) ?? {
+        s.status = (std.json.decode<Result>(data) ?? Result { error:"Could not read the project. Check the folder." }).error
+        return
+    }
+    if p.revision != s.p.revision { s.image = "" }
+    s.p = move p
+}
+
+priv fn apply(mut s: State, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let request = args.clone()
+    if request[0] != "project.create" {
+        request.insert(0,"${s.p.revision}") ?? { return false }
+        request.insert(0,"--revision") ?? { return false }
+    }
+    let data = command(s.bin,request)
+    let result = std.json.decode<Result>(data) ?? Result { error:"Unexpected engine response. Check the project." }
+    if result.error != "" { s.status = result.error.clone()
+        return false }
+    s.status = ""
+    if args[0] == "render" {
+        s.image = result.path.clone()
+    } else if args[0] == "node.quote" {
+        if result.transport != "pretend" || result.id == "" {
+            s.status = "Offline quote required. Set REDBAND_PRETEND=1 and restart."
+            return false
+        }
+        s.quote = result.id.clone()
+        s.cents = result.max_cents
+        s.details.clear()
+        for step in result.steps {
+            let amount = if step.cached { "cache hit" } else { "${step.max_cents} cents" }
+            s.details.push("${step.node}    ·    ${step.model}    ·    $amount")
+            s.details.push(step.settings.clone())
+            s.details.push(step.prompt.clone())
+            for item in step.inputs { s.details.push("Input    ${item.asset}") }
+        }
+        modal(mut s,"Confirm","")
+    } else {
+        refresh(mut s)
+        if args[0] == "project.create" { s.saved = "-" }
+    }
+    true
+}
+
+priv fn sync_view(mut s: State) needs { std.sys.Process, std.sys.Fs } {
+    if s.p.id == "" || s.modal != "" { return }
+    let data = std.json.encode(s.view.clone())
+    if data != s.saved && s.saved != "" {
+        let reply = command(s.bin,["session.set","desktop",data.clone()])
+        let result = std.json.decode<Result>(reply) ?? Result {error:"Could not save the desktop session."}
+        if result.error != "" { s.status = result.error.clone() }
+    } else {
+        let remote = std.sys.Fs.read_text("sessions/desktop.json") ?? ""
+        let v = std.json.decode<Session>(remote) ?? s.view.clone()
+        if v.zoom >= 25 && v.zoom <= 200 && v.frame <= 100000000 && valid_screen(v.screen) {
+            if s.view.frame != v.frame { s.image = "" }
+            s.view = move v
+        }
+    }
+    s.saved = std.json.encode(s.view.clone())
+}
+
+priv fn valid_screen(name: str) -> bool {
+    name == "Home" || name == "Canvas" || name == "Video" || name == "Library" || name == "Settings"
+}
+
+test "command responses can carry additional fields" {
+    let answer = std.json.decode<Result>("{\"revision\":4,\"path\":\"a.png\"}") ?? Result {}
+    assert(answer.path == "a.png")
+}

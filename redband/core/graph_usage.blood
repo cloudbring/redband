@@ -1,0 +1,48 @@
+namespace rb
+
+priv fn tokens(value: std.json.Value, field: str) -> u64 {
+    let v = value.get(field) ?? { return 0 }
+    std.num.min(v.as_u64() ?? 0,100000000)
+}
+
+// Never invent a settlement when a provider omits token or billing data.
+// The fallback stays explicitly marked as an estimate in node.status.
+priv fn usage_cents(provider: str, response: std.json.Value) -> u64 {
+    if provider == "kling" {
+        let data = response.get("data") ?? { return 0 }
+        let task = data.at(0) ?? { return 0 }
+        let billing = task.get("billing") ?? { return 0 }
+        let usd = 0.0
+        for i in 0..billing.len() {
+            let item = billing.at(i) ?? { return 0 }
+            let amount = item.get("amount") ?? { return 0 }
+            let n = amount.as_f64() ?? (std.num.parse_f64(amount.as_str() ?? "") ?? 0.0)
+            if !(n > 0.0 && n < 10000.0) { return 0 }
+            let kind = json_field(item,"charge_type")
+            if kind == "unit" && json_field(item,"package_type") == "video" { usd += n*0.14 }
+            else if kind == "cash" && json_field(item,"currency") == "USD" { usd += n }
+            else { return 0 }
+        }
+        return std.f64.ceil(usd*100.0-0.000001).to_u64()
+    }
+    let u = response.get("usage") ?? { return 0 }
+    if provider == "openai" {
+        let details = u.get("input_tokens_details") ?? { return 0 }
+        let output = tokens(u,"output_tokens")
+        if output == 0 { return 0 }
+        let quarter_micro = tokens(details,"text_tokens")*20 + tokens(details,"image_tokens")*32 +
+                            tokens(details,"cached_tokens")*5 + output*120
+        return (quarter_micro+39999)/40000
+    }
+    let modalities = u.get("output_tokens_by_modality") ?? { return 0 }
+    let text = tokens(u,"total_thought_tokens")
+    let image: u64 = 0
+    for i in 0..modalities.len() {
+        let part = modalities.at(i) ?? { return 0 }
+        let count = tokens(part,"tokens")
+        if json_field(part,"modality") == "image" { image += count }
+        else { text += count }
+    }
+    if image == 0 { return 0 }
+    (tokens(u,"total_input_tokens")*3 + text*15 + image*60 + 19999)/20000
+}

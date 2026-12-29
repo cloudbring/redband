@@ -1,0 +1,179 @@
+namespace hosted.v1
+
+pub type Version = u64 where self == 1
+
+// Same alphabet and length as local project IDs. No paths, URLs or traversal.
+priv fn portable(id: str) -> bool {
+    if id.len() == 0 || id.len() > 96 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+             (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+pub type Id = str where portable(self)
+
+@derive(std.Json)
+pub struct Ref { id: Id }
+
+@derive(std.Json)
+pub struct Request {
+    version: Version
+    request_id: Id
+    project: Id
+    operation: Operation
+}
+
+// The operation tag carries its arguments. Actor and workspace come from
+// the authenticated session. Each side effect requires its own durable key.
+@derive(std.Json)
+pub enum Operation {
+    @std.Json(rename: "session.resolve") SessionResolve
+    @std.Json(rename: "permission.check") PermissionCheck { resource: Id, action: Id }
+    @std.Json(rename: "entitlement.get") EntitlementGet { feature: Id }
+
+    @std.Json(rename: "artifact.resolve") ArtifactResolve { artifact: Id }
+    @std.Json(rename: "upload.begin") UploadBegin { key: Id, file: FileSpec }
+    @std.Json(rename: "upload.part") UploadPart { key: Id, upload: Id, offset: u64, size: u64, digest: Id }
+    @std.Json(rename: "upload.commit") UploadCommit { key: Id, upload: Id, digest: Id }
+    @std.Json(rename: "artifact.read") ArtifactRead { artifact: Id, offset: u64, size: u64 }
+
+    @std.Json(rename: "catalog.get") CatalogGet
+    @std.Json(rename: "quote.create") QuoteCreate { key: Id, model: Id, inputs: Vec<Ref>, fingerprint: Id, funding: Funding }
+    @std.Json(rename: "quote.accept") QuoteAccept { key: Id, quote: Id, fingerprint: Id, max_tokens: Tokens }
+    @std.Json(rename: "balance.get") BalanceGet
+    @std.Json(rename: "hold.create") HoldCreate { key: Id, acceptance: Id }
+    @std.Json(rename: "hold.settle") HoldSettle { key: Id, hold: Id, usage: Id }
+    @std.Json(rename: "hold.release") HoldRelease { key: Id, hold: Id }
+    @std.Json(rename: "usage.list") UsageList { cursor: u64 }
+
+    @std.Json(rename: "purchase.start") PurchaseStart { key: Id, offer: Id }
+    @std.Json(rename: "subscription.get") SubscriptionGet
+    @std.Json(rename: "subscription.change") SubscriptionChange { key: Id, plan: Id }
+    @std.Json(rename: "receipt.get") ReceiptGet { receipt: Id }
+
+    @std.Json(rename: "job.submit") JobSubmit { key: Id, revision: Id, hold: Id, fingerprint: Id, inputs: Vec<Ref> }
+    @std.Json(rename: "job.get") JobGet { job: Id }
+    @std.Json(rename: "job.cancel") JobCancel { key: Id, job: Id }
+    @std.Json(rename: "job.reconcile") JobReconcile { key: Id, job: Id }
+    @std.Json(rename: "events.watch") EventsWatch { after: u64 }
+
+    @std.Json(rename: "preview.create") PreviewCreate { key: Id, revision: Id, rendition: Id, viewer: Id, expires: u64 }
+    @std.Json(rename: "preview.get") PreviewGet { grant: Id }
+    @std.Json(rename: "preview.revoke") PreviewRevoke { key: Id, grant: Id }
+
+    @std.Json(rename: "destination.list") DestinationList
+    @std.Json(rename: "publish.prepare") PublishPrepare { key: Id, target: Publication }
+    @std.Json(rename: "publish.confirm") PublishConfirm { key: Id, delivery: Id, target: Publication, confirmation: Id }
+    @std.Json(rename: "publish.status") PublishStatus { delivery: Id }
+}
+
+@derive(std.Json)
+pub struct FileSpec {
+    digest: Id
+    size: u64
+    media_type: str
+}
+
+@derive(Copy, std.Json)
+pub enum Visibility { Private, Unlisted, Public }
+
+@derive(std.Json)
+pub struct Publication {
+    destination: Id
+    export_id: Id
+    revision: Id
+    visibility: Visibility
+}
+
+@derive(Copy, std.Json)
+pub enum JobState { Accepted, Running, Succeeded, Canceled, Failed, PendingReconciliation }
+
+@derive(std.Json)
+pub struct Event {
+    cursor: u64
+    job: Id
+    state: JobState
+}
+
+@derive(Copy, std.Json)
+pub enum ErrorCode {
+    HostedUnavailable, Denied, StaleRevision, KeyConflict, ExpiredQuote,
+    ChangedInput, InsufficientFunds, CursorExpired, PendingReconciliation
+}
+
+@derive(std.Json)
+pub struct Response {
+    version: Version
+    request_id: Id
+    result: Reply
+}
+
+@derive(std.Json)
+pub enum Reply {
+    Error { code: ErrorCode, retryable: bool, resources: Vec<Ref> }
+    Session { account: Id, tenant: Id, membership: Id }
+    Permission { allowed: bool }
+    Entitlement { feature: Id, granted: bool }
+    Artifact { artifact: Id, file: FileSpec }
+    Upload { upload: Id, next_offset: u64 }
+    Read { handle: Id, offset: u64, size: u64, expires: u64 }
+    Catalog { version: Id, models: Vec<Ref> }
+    Quote { quote: ManagedQuote }
+    Acceptance { acceptance: Id, quote: Id }
+    Balance { available: Tokens, reserved: Tokens }
+    Hold { hold: Id, state: HoldState, reserved: Tokens }
+    Usage { entries: Vec<Usage>, cursor: u64 }
+    Purchase { purchase: Id, offer: Id, tokens: Tokens, price: Cents }
+    Subscription { subscription: Id, plan: Id, expires: u64 }
+    Receipt { receipt: Id, charge: Charge }
+    Job { job: Id, state: JobState, outputs: Vec<Ref> }
+    Events { events: Vec<Event>, cursor: u64 }
+    Preview { grant: Id, revision: Id, rendition: Id, viewer: Id, expires: u64, revoked: bool }
+    Destinations { destinations: Vec<Ref> }
+    Delivery { delivery: Id, target: Publication, state: DeliveryState }
+}
+
+@derive(Copy, std.Json)
+pub enum DeliveryState { AwaitingConfirmation, Confirmed, Published, Failed }
+
+// Keep the mapping exhaustive as the catalog grows. Replies shared by
+// multiple operations still have to identify the originating request.
+pub fn Request.matches(request: Request, response: Response) -> bool {
+    if request.request_id != response.request_id { return false }
+    let reply = response.result
+    if reply is .Error { .. } { return true }
+    match request.operation {
+        .SessionResolve => reply is .Session { .. }
+        .PermissionCheck { .. } => reply is .Permission { .. }
+        .EntitlementGet { .. } => reply is .Entitlement { .. }
+        .ArtifactResolve { .. } | .UploadCommit { .. } => reply is .Artifact { .. }
+        .UploadBegin { .. } | .UploadPart { .. } => reply is .Upload { .. }
+        .ArtifactRead { .. } => reply is .Read { .. }
+        .CatalogGet => reply is .Catalog { .. }
+        .QuoteCreate { .. } => reply is .Quote { .. }
+        .QuoteAccept { .. } => reply is .Acceptance { .. }
+        .BalanceGet => reply is .Balance { .. }
+        .HoldCreate { .. } | .HoldSettle { .. } | .HoldRelease { .. } => reply is .Hold { .. }
+        .UsageList { .. } => reply is .Usage { .. }
+        .PurchaseStart { .. } => reply is .Purchase { .. }
+        .SubscriptionGet | .SubscriptionChange { .. } => reply is .Subscription { .. }
+        .ReceiptGet { .. } => reply is .Receipt { .. }
+        .JobSubmit { .. } | .JobGet { .. } | .JobCancel { .. } | .JobReconcile { .. } => reply is .Job { .. }
+        .EventsWatch { .. } => reply is .Events { .. }
+        .PreviewCreate { .. } | .PreviewGet { .. } | .PreviewRevoke { .. } => reply is .Preview { .. }
+        .DestinationList => reply is .Destinations { .. }
+        .PublishPrepare { .. } | .PublishConfirm { .. } | .PublishStatus { .. } => reply is .Delivery { .. }
+    }
+}
+
+// A local client can report this error without a transport or a hosted adapter.
+pub fn unavailable(request: Request) -> Response {
+    Response {
+        version: request.version
+        request_id: request.request_id.clone()
+        result: .Error { code: .HostedUnavailable, retryable: false, resources: [] }
+    }
+}

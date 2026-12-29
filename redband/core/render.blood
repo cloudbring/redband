@@ -1,0 +1,91 @@
+namespace rb
+
+@derive(std.Json)
+priv struct MovieReceipt {
+    version: u64 = 1
+    path: str
+    revision: u64
+    recipe: str
+    frames: u64
+    range: Vec<u64>
+    blake3: str
+    engine: str
+}
+
+@derive(std.Json)
+priv struct ShotReport {
+    ok: bool
+    frames: u64
+    engine: str
+}
+
+priv fn publish(p: Project, name: str, plan_only: bool, range: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if !valid(name) { return error("Choose a simple export name without an extension.") }
+    let bounds = range.split(":")
+    let start = if range == "" { 0 } else { number(bounds[0]) }
+    let stop = if bounds.len() == 2 { number(bounds[1]) } else { 0 }
+    if range != "" && (stop <= start || stop > 200000000) { return error("Specify a half-open START:END range.") }
+    let plan = shot_plan(p,start,"all",true,stop)
+    if plan.problem != "" { return error(plan.problem) }
+    std.sys.Fs.make_dir_all("cache/plans")?
+    let end = if stop == 0 { plan.frames } else { stop }
+    let frames = end-start
+    let key = digest(plan.doc)
+    let file = "cache/plans/$key.json"
+    std.sys.Fs.write_atomic(file,plan.doc)?
+    // Publishing a long movie must not prevent unrelated preview reads.
+    std.sys.Fs.make_dir_all("exports")?
+    let lock = std.sys.Fs.lock_path("exports/$name.mp4")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let path = "exports/$name.mp4"
+    let receipt_file = "exports/$name.json"
+    if !plan_only && std.sys.Fs.exists(path)? {
+        let saved = std.sys.Fs.read_text(receipt_file) ?? ""
+        let prior = std.json.decode<MovieReceipt>(saved) ?? MovieReceipt {
+            version:0, path:"", revision:0, recipe:"", frames:0, range:[], blake3:"", engine:""
+        }
+        if prior.version == 1 && prior.path == path && prior.recipe == file && prior.revision == p.revision
+            && prior.range.len() == 2 && prior.range[0] == start && prior.range[1] == end
+            && prior.frames == frames && file_hash(path)? == prior.blake3 { return saved }
+    }
+    let check = run(shot_binary(),["project","validate",file.clone(),"--preflight"])?
+    if !success(check) { return error(shot_problem(check)) }
+    if plan_only {
+        return "{\"path\":\"$file\",\"frames\":$frames,\"range\":[$start,$end],\"revision\":${p.revision}}"
+    }
+    let tmp = "exports/.$name.part.mp4"
+    let output = shot_run(["project","render",file.clone(),"--from","f$start","--to","f$end","-o",tmp.clone(),"--codec","h264","--replace"])?
+    if !success(output) { return error(shot_problem(output)) }
+    let report = std.json.decode<ShotReport>(output.stdout) ?? { return error("Missing Bloodshot receipt.") }
+    if !report.ok || report.frames != frames { return error("Incomplete movie. Check output space and retry.") }
+    let receipt = std.json.encode(MovieReceipt {
+        path:path.clone(), revision:p.revision, recipe:move file, frames:frames, range:[start,end]
+        blake3:file_hash(tmp)?, engine:report.engine.clone()
+    })
+    std.sys.Fs.rename(tmp,path)?
+    std.sys.Fs.write_atomic(receipt_file,receipt)?
+    receipt
+}
+
+pub fn render(p: Project, a: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if a.is_empty() { return error("Choose a render command.") }
+    if a[0] == "export" && (a.len() == 2 || a.len() == 3) {
+        return publish(p,a[1],false,if a.len() == 3 { a[2].clone() } else { "" })?
+    }
+    if a[0] == "export.plan" && (a.len() == 1 || a.len() == 2) {
+        return publish(p,"plan",true,if a.len() == 2 { a[1].clone() } else { "" })?
+    }
+    std.sys.Fs.make_dir_all("cache/frames")?
+    let lock = std.sys.Fs.lock_path("cache/render.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    match a[0] {
+        "render" if a.len() == 3 => frame_page(p,a[1],a[2],"")?
+        "render" if a.len() == 4 && (a[3] == "manifest" || a[3] == "tree") => frame_page(p,a[1],a[2],a[3])?
+        "resource.get" if a.len() == 2 => pinned_frame(p,a[1])?
+        "cache.status" if a.len() == 1 => cache_trim(std.u64.MAX)?
+        "cache.trim" if a.len() == 2 && number(a[1]) != std.u64.MAX => cache_trim(number(a[1]))?
+        _ => error("Check the arguments for this render command.")
+    }
+}

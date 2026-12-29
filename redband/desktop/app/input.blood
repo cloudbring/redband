@@ -1,0 +1,218 @@
+namespace desk
+
+priv fn press(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, Picker, std.sys.Env } {
+    s.focus = ""
+    s.dx = x
+    s.dy = y
+    let action = hit(s,x,y)
+    if s.modal == "" {
+        if action.starts_with("node ") || action.starts_with("clip ") || action.starts_with("end ") || action.starts_with("out ") { s.drag = action.clone() }
+        if action == "" && s.view.screen == "Canvas" && x >= 232 && y > 59 {
+            s.drag = "pan"
+            s.view.selected = ""
+            s.wire = ""
+        }
+        if action == "ruler" {
+            s.drag = "ruler"
+            let frame = frame_at(s,x)
+            seek(mut s,frame)
+        }
+    }
+    if action != "" { activate(mut s,action) }
+}
+
+priv fn motion(mut s: State, x: i64, y: i64) {
+    s.mx = x
+    s.my = y
+    s.hover = hit(s,x,y)
+    if s.drag == "pan" {
+        s.pan_x += x-s.dx
+        s.pan_y += y-s.dy
+        s.dx = x
+        s.dy = y
+    } else if s.drag == "ruler" {
+        let f = frame_at(s,x)
+        seek(mut s,f)
+    }
+}
+
+priv fn release(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, Picker, std.sys.Env } {
+    let action = s.drag.clone()
+    s.drag = ""
+    if action == "" || (x == s.dx && y == s.dy) { return }
+    if action.starts_with("out ") {
+        let dest = hit(s,x,y)
+        if dest.starts_with("in ") { activate(mut s,dest) }
+        return
+    }
+    let id = s.view.selected.clone()
+    if action.starts_with("node ") {
+        let i = selected(s)
+        if i >= s.p.nodes.len() { return }
+        let z = s.view.zoom.to_i64()
+        let nx = s.p.nodes[i].x%10000000+(x-s.dx)*100/z
+        let ny = s.p.nodes[i].y%10000000+(y-s.dy)*100/z
+        let _ = apply(mut s,["node.move",id,"$nx","$ny"])
+    } else if action.starts_with("clip ") || action.starts_with("end ") {
+        let i = clip(s)
+        if i >= s.p.clips.len() { return }
+        let item = s.p.clips[i].clone()
+        if action.starts_with("end ") {
+            let end = frame_at(s,x)
+            if end > item.at { let _ = apply(mut s,["clip.trim",id,"${item.offset}","${end-item.at}"]) }
+        } else {
+            let row = (y-baseline(s)-78)/44
+            let start = frame_at(s,x-(s.dx-position(s,item.at)))
+            if row >= 0 && row < 4 {
+                let track = s.track/4*4+row.to_u64()
+                let _ = apply(mut s,["clip.move",id,"$track","$start"])
+            }
+        }
+    }
+}
+
+priv fn type_text(mut s: State, value: str) {
+    if s.all {
+        s.input = ""
+        s.cursor = 0
+        s.all = false
+    }
+    if s.input.len()+value.len() > 16000 { s.status = "Text is too long."
+        return }
+    s.input = "${s.input[0..s.cursor]}$value${s.input[s.cursor..s.input.len()]}"
+    s.cursor += value.len()
+}
+
+priv fn erase(mut s: State, forward: bool) {
+    if s.all { type_text(mut s,"")
+        return }
+    let from = s.cursor
+    let to = from
+    if forward && from < s.input.len() { to = std.text.next_grapheme(s.input,from) }
+    if !forward && from > 0 { from = std.text.prev_grapheme(s.input,from) }
+    s.input = "${s.input[0..from]}${s.input[to..s.input.len()]}"
+    s.cursor = from
+}
+
+priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native, Picker, std.sys.Env } {
+    let shift = mods%4 != 0
+    let command_key = mods/64%4 != 0 || mods/1024%4 != 0
+    if code == 43 { move_focus(mut s,shift)
+        return }
+    if code == 40 || code == 88 {
+        let action = if s.focus != "" { s.focus.clone() } else if s.modal == "Takes" { "" } else if s.modal != "" { "Apply" } else { "tool Edit" }
+        if action != "" { activate(mut s,action) }
+        return
+    }
+    if code == 41 {
+        if s.modal != "" { activate(mut s,"Cancel") }
+        else { s.status = ""
+            s.focus = ""
+            s.wire = ""
+            s.view.selected = "" }
+        return
+    }
+    if s.modal != "" {
+        if s.modal == "Takes" || s.modal == "Confirm" {
+            if code == 81 || code == 82 { wheel(mut s,if code == 81 { -1 } else { 1 }) }
+            return
+        }
+        if code == 42 || code == 76 { erase(mut s,code == 76) }
+        if command_key && code == 4 { s.all = true }
+        if command_key && code == 25 {
+            let value = Native.paste()
+            if value != 0 {
+                defer Native.free(value)
+                type_text(mut s,filename(value))
+            }
+        }
+        if code == 79 || code == 80 {
+            s.all = false
+            if code == 79 && s.cursor < s.input.len() { s.cursor = std.text.next_grapheme(s.input,s.cursor) }
+            if code == 80 && s.cursor > 0 { s.cursor = std.text.prev_grapheme(s.input,s.cursor) }
+        }
+        return
+    }
+    if command_key {
+        match code {
+            29 => activate(mut s,if shift { "redo" } else { "undo" })
+            14 => activate(mut s,"Search")
+            12 => activate(mut s,"Import")
+            54 => go(mut s,"Settings")
+            _ => ()
+        }
+        return
+    }
+    let i = selected(s)
+    let n = s.p.nodes.len()
+    if s.view.screen == "Canvas" {
+        match code {
+            79 | 80 | 81 | 82 if n > 0 => {
+                let j = if i == n { 0 } else if code == 79 || code == 81 { (i+1)%n } else { (i+n-1)%n }
+                let node = s.p.nodes[j]
+                s.view.selected = node.id.clone()
+                s.pan_x = (s.w+232)/2-(node.x%10000000+114)*s.view.zoom.to_i64()/100
+                s.pan_y = s.h/2-(node.y%10000000+75)*s.view.zoom.to_i64()/100
+                s.focus = "node ${node.id}"
+            }
+            42 | 76 if i < n => {
+                let id = s.view.selected.clone()
+                let _ = apply(mut s,["node.remove",id])
+            }
+            17 => activate(mut s,"Prompt")
+            10 => activate(mut s,"tool Group")
+            45 => activate(mut s,"less")
+            46 => activate(mut s,"more")
+            _ => ()
+        }
+    } else if s.view.screen == "Video" {
+        match code {
+            79 => activate(mut s,"next")
+            80 => activate(mut s,"prev")
+            81 if s.track < 1024 => { s.track += 1 }
+            82 if s.track > 0 => { s.track -= 1 }
+            44 => activate(mut s,"Preview")
+            22 => activate(mut s,"Split")
+            42 | 76 => activate(mut s,"Remove")
+            _ => ()
+        }
+    }
+}
+
+priv fn wheel(mut s: State, amount: i64) {
+    if amount == 0 { return }
+    if s.modal == "Confirm" {
+        let k = s.scroll-amount
+        if k < 0 { s.scroll = 0 } else if k < s.details.len().to_i64() { s.scroll = k }
+    } else if s.modal == "Takes" || (s.modal == "" && (s.view.screen == "Library" || s.view.screen == "Home" || s.view.screen == "Video")) {
+        let i = selected(s)
+        let n = if s.modal == "Takes" && i < s.p.nodes.len() { s.p.nodes[i].takes.len() } else { s.p.assets.len() }
+        let k = s.scroll-amount
+        if k < 0 { s.scroll = 0 } else if k < n.to_i64() { s.scroll = k }
+    } else if s.modal == "" && s.view.screen == "Canvas" {
+        let x = s.mx
+        let y = s.my
+        zoom(mut s,if amount > 0 { 10 } else { -10 },x,y)
+    }
+}
+
+test "backspace removes one grapheme and an edit preserves the suffix" {
+    let s = State { bin:"", p:Project {id:"p"} }
+    type_text(mut s,"A🚀éZ")
+    s.cursor = s.input.len()-1
+    erase(mut s,false)
+    assert(s.input == "A🚀Z")
+    type_text(mut s,"é")
+    assert(s.input == "A🚀éZ")
+    s.all = true
+    type_text(mut s,"ok")
+    assert(s.input == "ok" && s.cursor == 2)
+}
+
+test "zoom preserves the world-space cursor and rational timeline selection" {
+    let s = State { bin:"", p:Project {id:"p", rate:30000, denominator:1001} }
+    zoom(mut s,50,435,275)
+    assert(s.pan_x == -165 && s.pan_y == -25)
+    seek(mut s,18000)
+    assert(frame_at(s,position(s,18000)) == 18000)
+}

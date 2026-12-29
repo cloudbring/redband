@@ -1,0 +1,81 @@
+namespace rb
+
+@derive(std.Json)
+pub struct Asset {
+    id: str
+    path: str
+    hash: str
+    text: str = ""
+    kind: str
+    frames: u64
+    audio: bool
+}
+
+@derive(std.Json)
+pub struct Node {
+    id: str
+    kind: str
+    text: str = ""
+    inputs: Vec<str> = []
+    takes: Vec<str> = []
+    selected: str = ""
+    x: i64 = 0
+    y: i64 = 0
+    group: str = ""
+}
+
+@derive(std.Json)
+pub struct Clip {
+    id: str
+    src: str
+    track: u64
+    at: u64
+    duration: u64
+    offset: u64 = 0
+    group: str = ""
+    node: str = ""
+    gain: u64 = 100
+    fade_in: u64 = 0
+    fade_out: u64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    opacity: u64 = 100
+    mask: str = ""
+    fit: str = "contain"
+    motion: Vec<MotionKey> = []
+}
+
+@derive(std.Json)
+pub struct Project {
+    version: u64 = 1
+    id: str
+    revision: u64 = 0
+    rate: u64 = 24
+    denominator: u64 = 1
+    undo: Vec<u64> = []
+    redo: Vec<u64> = []
+    width: u64 = 1920
+    height: u64 = 1080
+    assets: Vec<Asset> = []
+    nodes: Vec<Node> = []
+    clips: Vec<Clip> = []
+}
+
+test "portable project JSON" {
+    let p = Project { id: "demo" }
+    let q = std.json.decode<Project>(std.json.encode(p)) ?? Project { id: "failure" }
+    assert(q.id == "demo")
+}
+
+@derive(std.Json)
+pub struct MotionKey {
+    at: i64
+    tx: i64 = 0
+    ty: i64 = 0
+    scale: u64 = 100
+    opacity: u64 = 100
+    rotation: i64 = 0
+    ease: str = "linear"
+}

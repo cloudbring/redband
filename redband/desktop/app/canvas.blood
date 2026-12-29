@@ -1,0 +1,126 @@
+namespace desk
+
+priv fn zx(s: State, n: Node) -> i64 {
+    s.pan_x + (n.x % 10000000)*s.view.zoom.to_i64()/100
+}
+
+priv fn zy(s: State, n: Node) -> i64 {
+    s.pan_y + (n.y % 10000000)*s.view.zoom.to_i64()/100
+}
+
+priv fn node_color(kind: str) -> u64 {
+    match kind {
+        "prompt" => PEACH
+        "video" => PINK
+        "reference" => GREEN
+        _ => BLUE
+    }
+}
+
+priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64) needs { Native } {
+    let n = s.p.nodes[i].clone()
+    let x = zx(s,n)
+    let y = zy(s,n)
+    if x+width < 224 || x > s.w || y+height < 60 || y > s.h { return }
+    let selected = n.id == s.view.selected
+    let color = node_color(n.kind)
+    let name = "node ${n.id}"
+    let edge = if selected || s.focus == name { ACCENT } else if s.hover == name { QUIET } else { EDGE }
+    box(c,x-2,y-2,width+4,height+4,edge,12)
+    box(c,x,y,width,height,PANEL,10)
+    target(mut s,name,x,y,width,height)
+    box(c,x+10,y+12,8,8,color,4)
+    if width < 142 {
+        label(c,x+10,y+21,width-19,n.id,FG,11,true)
+    } else {
+        label(c,x+26,y+7,width-32,"${n.kind}    /    ${n.id}",FG,13,true)
+    }
+    if height > 70 {
+        box(c,x+8,y+31,width-16,height-61,FACE,6)
+        let image = if n.kind == "reference" { n.text.clone() } else { n.selected.clone() }
+        let shown = false
+        if image != "" {
+            for a in s.p.assets {
+                if a.id == image && a.path.ends_with(".png") {
+                    shown = picture(c,a.path,x+8,y+31,width-16,height-61)
+                    break
+                }
+            }
+        }
+        if !shown { label(c,x+15,y+height/2-8,width-30,if n.text == "" { "Enter a prompt" } else { n.text.clone() },SOFT) }
+        let detail = if n.group != "" { "Group · ${n.group}" } else { "${n.inputs.len()} inputs    ${n.takes.len()} takes" }
+        label(c,x+10,y+height-23,width-20,detail,QUIET,11)
+    }
+    for end in [false,true] {
+        let cx = if end { x+width } else { x }
+        box(c,cx-7,y+height/2-7,14,14,BG,7)
+        box(c,cx-5,y+height/2-5,10,10,if end { color } else { ACCENT },5)
+        let port = if end { "out" } else { "in" }
+        target(mut s,"$port ${n.id}",cx-10,y+height/2-10,20,20)
+    }
+}
+
+priv fn canvas(c: u64, mut s: State) needs { Native } {
+    let z = s.view.zoom.to_i64()
+    let w = 228*z/100
+    let h = 150*z/100
+    Native.save(c)
+    Native.rect(c,232.0,60.0,(s.w-240).to_f64(),(s.h-68).to_f64())
+    Native.clip(c)
+    let row = 60+s.pan_y%24
+    ink(c,EDGE)
+    while row < s.h {
+        let x = 232+s.pan_x%24
+        while x < s.w {
+            Native.rect(c,x.to_f64(),row.to_f64(),1.5,1.5)
+            x += 24
+        }
+        row += 24
+    }
+    Native.fill(c)
+    let by_id: Map<str,u64> = Map.new()
+    for i in 0..s.p.nodes.len() { by_id.insert(s.p.nodes[i].id.clone(),i) }
+    for n in s.p.nodes {
+        let x = zx(s,n)
+        let y = zy(s,n)+h/2
+        for source in n.inputs {
+            let i = by_id.get(source) ?? { continue }
+            let a = s.p.nodes[i]
+            let ax = zx(s,a)+w
+            let ay = zy(s,a)+h/2
+            if (ax < 232 && x < 232) || (ax > s.w && x > s.w) || (ay < 60 && y < 60) || (ay > s.h && y > s.h) { continue }
+            wire(c,ax,ay,x,y,if n.id == s.view.selected { ACCENT } else { 0x686e84 })
+        }
+        if s.wire == n.id { wire(c,x+w,y,s.mx,s.my,ACCENT) }
+    }
+    for i in 0..s.p.nodes.len() { card(c,mut s,i,w,h) }
+    if s.p.nodes.is_empty() {
+        let center = (s.w+232)/2
+        label(c,center-109,s.h/2-30,250,"Start with a prompt",FG,20,true)
+        label(c,center-141,s.h/2+8,314,"Add a node below or drop a reference file.",QUIET)
+    }
+    Native.restore(c)
+    let left = (s.w+232-640)/2
+    let bottom = s.h-58
+    box(c,left-7,bottom-7,678,46,EDGE,14)
+    box(c,left-6,bottom-6,676,44,PANEL,13)
+    let x = left
+    for name in ["Prompt","Image","Google","Video","Edit","Group","Takes","Run"] {
+        let span = if name == "Prompt" { 80 } else { 66 }
+        button(c,mut s,"tool $name",x,bottom,span,"$name",if name == "Run" { FG } else { PANEL })
+        x += span
+    }
+    button(c,mut s,"less",x,bottom,31,"−")
+    button(c,mut s,"reset",x+31,bottom,57,"$z%")
+    button(c,mut s,"more",x+88,bottom,31,"+")
+    let selected_node = selected(s)
+    if selected_node < s.p.nodes.len() {
+        let kind = s.p.nodes[selected_node].kind.clone()
+        if kind == "image" || kind == "google" || kind == "video" {
+            button(c,mut s,"tool Fresh",s.w-317,73,102,"New take")
+            button(c,mut s,"tool Pin",s.w-208,73,111,"Pin to clip")
+        }
+    }
+    if s.quote != "" { button(c,mut s,"Poll",s.w-90,73,67,"Poll") }
+    if s.wire != "" { label(c,256,76,360,"Select an input port to connect ${s.wire}",ACCENT) }
+}

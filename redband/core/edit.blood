@@ -1,0 +1,118 @@
+namespace rb
+
+pub fn clip_index(p: Project, id: str) -> u64 {
+    for i in 0..p.clips.len() { if p.clips[i].id == id { return i } }
+    p.clips.len()
+}
+
+priv fn nearest(p: Project, id: str, at: u64, distance: u64) -> u64 {
+    let best = at
+    let delta = distance
+    for c in p.clips {
+        if c.id == id { continue }
+        for edge in [c.at,c.at+c.duration] {
+            let diff = if edge > at { edge-at } else { at-edge }
+            if diff <= delta { delta = diff
+                best = edge }
+        }
+    }
+    best
+}
+
+pub fn check_clip(p: Project, c: Clip) -> str {
+    if !valid(c.id) || c.at > 100000000 || c.duration == 0 || c.duration > 100000000 || c.offset > 100000000 || c.track > 1024 { return "Check the clip ID, track and frame bounds." }
+    if c.fit != "contain" && c.fit != "cover" && c.fit != "stretch" { return "Use contain, cover or stretch." }
+    let i = asset_index(p,c.src)
+    if i == p.assets.len() { return "Import the source first." }
+    let limit = p.assets[i].frames
+    if limit > 0 && c.offset+c.duration > limit { return "The clip ends after the source." }
+    if !valid_motion(c) { return "Check motion values, easing and increasing key times." }
+    if c.mask != "" {
+        let j = asset_index(p,c.mask)
+        if j == p.assets.len() { return "Missing mask." }
+        if p.assets[j].kind == "audio" || p.assets[i].kind == "audio" { return "Masks require visual layers." }
+        if p.assets[j].frames > 0 && c.offset+c.duration > p.assets[j].frames { return "The clip ends after its mask." }
+    }
+    if c.group != "" && !valid(c.group) { return "Invalid group." }
+    if c.gain > 1000 || c.opacity > 100 || c.fade_in > c.duration || c.fade_out > c.duration || c.fade_in+c.fade_out > c.duration { return "Check volume, opacity and fade lengths." }
+    if c.width > 15360 || c.height > 15360 || (c.width == 0) != (c.height == 0) || c.x < -15360 || c.x > 15360 || c.y < -15360 || c.y > 15360 { return "Invalid clip bounds." }
+    if c.x%2 != 0 || c.y%2 != 0 || c.width%2 != 0 || c.height%2 != 0 { return "Use even pixel coordinates and dimensions." }
+    ""
+}
+
+pub fn edit(mut p: Project, a: Vec<str>) -> str {
+    let bad = "Check the arguments for this timeline command."
+    if a.len() < 2 { return bad }
+    let op = a[0]
+    if op == "clip.put" && a.len() == 2 {
+        let c = std.json.decode<Clip>(a[1]) ?? { return bad }
+        let msg = check_clip(p,c)
+        if msg != "" { return msg }
+        let i = clip_index(p,c.id)
+        if i == p.clips.len() { p.clips.push(move c) } else { p.clips[i] = move c }
+        return ""
+    }
+    let i = clip_index(p,a[1])
+    if op == "clip.add" && (a.len() == 6 || a.len() == 7) {
+        if i != p.clips.len() { return "Clip already exists." }
+        let c = Clip { id:a[1].clone(), src:a[2].clone(), track:number(a[3]), at:number(a[4]), duration:number(a[5]), offset:if a.len() == 7 { number(a[6]) } else { 0 } }
+        let msg = check_clip(p,c)
+        if msg != "" { return msg }
+        p.clips.push(move c)
+        return ""
+    }
+    if i == p.clips.len() { return "Unknown clip." }
+    let c = p.clips[i].clone()
+    match op {
+        "clip.trim" if a.len() == 4 => {
+            c.offset = number(a[2])
+            c.duration = number(a[3])
+        }
+        "clip.move" if a.len() == 4 => {
+            c.track = number(a[2])
+            c.at = number(a[3])
+        }
+        "clip.snap" if a.len() == 4 => {
+            if number(a[2]) > 100000000 || number(a[3]) > 100000000 { return bad }
+            c.at = nearest(p,c.id,number(a[2]),number(a[3]))
+        }
+        "clip.split" if a.len() == 4 => {
+            let f = number(a[2])
+            if !valid(a[3]) || clip_index(p,a[3]) != p.clips.len() || f <= c.at || f >= c.at+c.duration { return bad }
+            let tail = c.clone()
+            tail.id = a[3].clone()
+            tail.at = f
+            tail.duration -= f-c.at
+            tail.offset += f-c.at
+            for k in 0..tail.motion.len() { tail.motion[k].at -= (f-c.at).to_i64() }
+            tail.fade_in = 0
+            c.duration = f-c.at
+            c.fade_out = 0
+            if tail.fade_out > tail.duration || c.fade_in > c.duration { return "Shorten the fade before splitting." }
+            p.clips.push(move tail)
+        }
+        "clip.replace" if a.len() == 3 => { c.src = a[2].clone() }
+        "clip.group" if a.len() == 3 => { c.group = a[2].clone() }
+        "clip.audio" if a.len() == 5 => {
+            c.gain = number(a[2])
+            c.fade_in = number(a[3])
+            c.fade_out = number(a[4])
+        }
+        "clip.remove" | "clip.ripple" if a.len() == 2 => {
+            let _ = p.clips.remove(i) ?? { return bad }
+            if op == "clip.ripple" {
+                for j in 0..p.clips.len() {
+                    if p.clips[j].track == c.track && p.clips[j].at >= c.at+c.duration {
+                        p.clips[j].at -= c.duration
+                    }
+                }
+            }
+            return ""
+        }
+        _ => { return bad }
+    }
+    let msg = check_clip(p,c)
+    if msg != "" { return msg }
+    p.clips[i] = move c
+    ""
+}

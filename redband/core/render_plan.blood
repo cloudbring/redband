@@ -1,0 +1,248 @@
+namespace rb
+
+// Each dependency is a resource request, pinned to the same project revision.
+@derive(std.Json)
+priv struct FrameInput {
+    id: str
+    op: str
+    uri: str
+}
+
+priv struct ShotPlan {
+    problem: str = ""
+    doc: str = ""
+    frames: u64 = 0
+    inputs: Vec<FrameInput> = []
+}
+
+priv fn frame_uri(p: Project, frame: u64, scope: str) -> str {
+    "redband://project/${p.id}/revisions/${p.revision}/frames/$frame/$scope"
+}
+
+priv fn source_asset(p: Project, scope: str) -> str {
+    let parts = scope.split(":")
+    if parts.len() != 2 || !valid(parts[1]) { return "" }
+    if parts[0] == "asset" { return parts[1].clone() }
+    if parts[0] == "node" {
+        for n in p.nodes {
+            if n.id == parts[1] {
+                if n.kind == "reference" { return n.text.clone() }
+                return n.selected.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn selected_layers(p: Project, scope: str) -> Vec<Clip> {
+    let parts = scope.split(":")
+    let layer: Vec<Clip> = []
+    if scope == "all" { return p.clips.clone() }
+    if parts.len() != 2 { return [] }
+    if parts[0] == "group" && valid(parts[1]) {
+        for c in p.clips { if c.group == parts[1] { layer.push(c.clone()) } }
+        return move layer
+    }
+    let ids = parts[1].split(",")
+    if parts[0] != "layers" && (ids.len() != 1 || (parts[0] != "layer" && parts[0] != "mask")) { return [] }
+    for id in ids {
+        if !valid(id) { return [] }
+        let i = clip_index(p,id)
+        if i >= p.clips.len() { return [] }
+        let c = p.clips[i].clone()
+        if parts[0] == "mask" {
+            if c.mask == "" { return [] }
+            c.src = c.mask.clone()
+            c.mask = ""
+            c.opacity = 100
+            for k in 0..c.motion.len() { c.motion[k].opacity = 100 }
+            c.gain = 0
+        }
+        layer.push(move c)
+    }
+    move layer
+}
+
+priv fn shot_media(p: Project, asset: Asset) -> str {
+    if asset.kind == "title" {
+        let size = if p.height < 200 { 16 } else { p.height / 14 }
+        let text = std.json.encode(asset.text.clone())
+        return "{\"type\":\"text\",\"text\":$text,\"size\":$size,\"color\":\"#FFFFFF\",\"weight\":\"bold\",\"align\":\"center\"}"
+    }
+    // Only let the renderer follow imports in the immutable local media store.
+    let parts = asset.path.split(".")
+    if parts.len() != 2 || parts[0] != "media/${asset.hash}" || !valid(asset.hash) || !valid(parts[1]) { return "" }
+    std.json.encode("../../${asset.path}")
+}
+
+priv fn shot_clip(p: Project, c: Clip, source: Asset, mask: bool, movie: bool) -> str {
+    let v = source.kind != "audio"
+    let a = movie && !mask && source.audio && c.gain > 0
+    let gain = if a { 20.0 * std.f64.log10(c.gain.to_f64()/100.0) } else { 0.0 }
+    let width = if c.width == 0 { p.width } else { c.width }
+    let height = if c.height == 0 { p.height } else { c.height }
+    let id = if mask { "m_${c.id}" } else { "c_${c.id}" }
+    let track = if mask { c.track * 2 + 1 } else { c.track * 2 }
+    let offset = if source.kind == "title" || source.kind == "image" { 0 } else { c.offset }
+    let opacity = if mask { 1.0 } else { c.opacity.to_f64()/100.0 }
+    let rect = if v { ",\"fit\":\"${c.fit}\",\"rect\":[${c.x},${c.y},$width,$height]" } else { "" }
+    let fades = if a { ",\"fade_in\":${c.fade_in},\"fade_out\":${c.fade_out}" } else { "" }
+    let transform = shot_motion(c,mask)
+    let matte = if !mask && c.mask != "" {
+        ",\"matte\":{\"clip\":\"m_${c.id}\",\"mode\":\"luma\"}"
+    } else { "" }
+    "{\"id\":\"$id\",\"src\":\"${source.id}\",\"track\":$track,\"at\":${c.at},\"in\":$offset,\"duration\":${c.duration},\"video\":$v,\"audio\":$a,\"gain_db\":$gain,\"opacity\":$opacity$rect$fades$matte$transform}"
+}
+
+priv fn frame_inputs(p: Project, c: Clip, frame: u64, scope: str) -> Vec<FrameInput> {
+    let links: Vec<FrameInput> = []
+    if scope.starts_with("asset:") { return [] }
+    if scope.starts_with("mask:") || scope.starts_with("layer:") || scope.starts_with("node:") {
+        let at = frame - c.at + c.offset
+        links.push(FrameInput { id:c.src.clone(), op:"source", uri:frame_uri(p,at,"asset:${c.src}") })
+        if c.mask != "" {
+            links.push(FrameInput { id:c.mask.clone(), op:"luma", uri:frame_uri(p,frame,"mask:${c.id}") })
+        }
+    } else {
+        links.push(FrameInput { id:c.id.clone(), op:"over", uri:frame_uri(p,frame,"layer:${c.id}") })
+    }
+    move links
+}
+
+// For a still, include only its active layers. Unrelated edits cannot change
+// the cache key. Preserve clip-local time and map mask clips to private tracks.
+priv fn shot_plan(p: Project, frame: u64, scope: str, movie: bool, stop: u64) -> ShotPlan {
+    let bad = ShotPlan { problem:"Unknown scope, unavailable take or missing layer." }
+    if !valid(p.id) || frame > 200000000 { return move bad }
+    let items = selected_layers(p,scope)
+    let source = source_asset(p,scope)
+    let end: u64 = 0
+    if source != "" {
+        let i = asset_index(p,source)
+        if i >= p.assets.len() || p.assets[i].kind == "audio" { return move bad }
+        end = if p.assets[i].frames == 0 { frame+1 } else { p.assets[i].frames }
+        items.push(Clip { id:"input", src:source.clone(), track:0, at:0, duration:end })
+    } else {
+        if items.is_empty() { return move bad }
+        for c in p.clips {
+            if c.at > 100000000 || c.duration > 100000000 { return move bad }
+            if end < c.at + c.duration { end = c.at + c.duration }
+        }
+    }
+    if frame >= end || stop > end { return ShotPlan { problem:"Frame outside the composition." } }
+    items.sort_by_key { c => c.track }
+    let media: Vec<str> = []
+    let clips: Vec<str> = []
+    let seen: Vec<str> = []
+    let inputs: Vec<FrameInput> = []
+    for c in items {
+        if movie && stop > 0 && (c.at >= stop || c.at + c.duration <= frame) { continue }
+        if !movie && (frame < c.at || frame >= c.at + c.duration) { continue }
+        let msg = check_clip(p,c)
+        if msg != "" { return ShotPlan { problem:msg } }
+        let asset = p.assets[asset_index(p,c.src)]
+        if asset.kind == "audio" && (!movie || c.gain == 0) { continue }
+        for id in [c.src.clone(),c.mask.clone()] {
+            if id == "" || seen.contains(id) { continue }
+            let info = shot_media(p,p.assets[asset_index(p,id)])
+            if info == "" || !valid(id) { return ShotPlan { problem:"Relink this source with a local media file." } }
+            media.push("\"$id\":$info")
+            seen.push(id.clone())
+        }
+        if !movie { inputs.append_move(frame_inputs(p,c,frame,scope)) }
+        clips.push(shot_clip(p,c,asset,false,movie))
+        if c.mask != "" {
+            let matte = p.assets[asset_index(p,c.mask)]
+            if matte.kind == "audio" { return ShotPlan { problem:"Choose an image or video mask." } }
+            clips.push(shot_clip(p,c,matte,true,movie))
+        }
+    }
+    if clips.is_empty() || (movie && stop > 0) {
+        media.push("\"redband.blank\":{\"type\":\"solid\",\"color\":\"#00000000\"}")
+        clips.push("{\"id\":\"redband.empty\",\"src\":\"redband.blank\",\"track\":65535,\"at\":0,\"in\":0,\"duration\":$end}")
+    }
+    let sources = std.text.join(media,",")
+    let stack = std.text.join(clips,",")
+    let doc = "{\"version\":1,\"size\":[${p.width},${p.height}],\"rate\":\"${p.rate}/${p.denominator}\",\"media\":{$sources},\"clips\":[$stack]}"
+    ShotPlan { doc:move doc, frames:end, inputs:move inputs }
+}
+
+// Values live on Redband's clip-local clock. Mask and subject share the same
+// pose; opacity is applied only once to the subject.
+priv fn shot_motion(c: Clip, mask: bool) -> str {
+    if c.motion.is_empty() { return "" }
+    let fields: Vec<str> = []
+    for prop in ["tx","ty","rotation","opacity","scale_x","scale_y"] {
+        if mask && prop == "opacity" { continue }
+        let keys: Vec<str> = []
+        for k in c.motion {
+            let value = match prop {
+                "tx" => k.tx.to_f64()
+                "ty" => k.ty.to_f64()
+                "rotation" => k.rotation.to_f64()
+                "opacity" => k.opacity.to_f64()/100.0
+                _ => k.scale.to_f64()/100.0
+            }
+            let ease = std.json.encode(k.ease.clone())
+            keys.push("{\"at\":${k.at},\"value\":$value,\"ease\":$ease}")
+        }
+        let array = std.text.join(keys,",")
+        fields.push("\"$prop\":[$array]")
+    }
+    let props = std.text.join(fields,",")
+    ",\"transform\":{$props}"
+}
+
+priv fn valid_motion(c: Clip) -> bool {
+    let prev:i64 = -9007199254740992
+    for k in c.motion {
+        if k.at <= prev || k.at > 9007199254740991 || k.tx < -1000000 || k.tx > 1000000
+            || k.ty < -1000000 || k.ty > 1000000 || k.scale > 12800 || k.opacity > 100
+            || k.rotation < -360000 || k.rotation > 360000
+            || (k.ease != "linear" && k.ease != "smooth" && k.ease != "hold") { return false }
+        prev = k.at
+    }
+    c.motion.len() <= 65536
+}
+
+test "range plans retain local clocks and discard unrelated sources" {
+    let p = Project {
+        id:"roll", rate:30000, denominator:1001
+        assets:[
+            Asset { id:"a", path:"media/aa.mp4", hash:"aa", kind:"video", frames:300, audio:true },
+            Asset { id:"b", path:"media/bb.mp4", hash:"bb", kind:"video", frames:300, audio:true }
+        ]
+        clips:[
+            Clip { id:"first", src:"a", track:0, at:0, duration:60 },
+            Clip { id:"second", src:"b", track:0, at:60, duration:60, offset:48 }
+        ]
+    }
+    let selection = shot_plan(p,65,"all",true,120)
+    assert(selection.problem == "" && selection.frames == 120)
+    assert(selection.doc.contains("30000/1001") && !selection.doc.contains("aa.mp4"))
+    assert(selection.doc.contains("\"at\":60,\"in\":48"))
+    let one = shot_plan(p,65,"layer:second",false,0)
+    assert(one.inputs.len() == 1 && one.inputs[0].uri.ends_with("/53/asset:b"))
+    assert(!shot_plan(p,60,"group:missing",false,0).problem.is_empty())
+}
+
+test "reject invalid motion keys and escaping media paths" {
+    let c = Clip { id:"layer", src:"a", track:0, at:0, duration:10,
+        motion:[MotionKey { at:-2, opacity:20 },MotionKey { at:4, scale:103 }] }
+    assert(valid_motion(c))
+    c.motion[1].at = -2
+    assert(!valid_motion(c))
+    let a = Asset { id:"a", path:"media/../other.png", hash:"test", kind:"image", frames:0, audio:false }
+    assert(shot_media(Project { id:"roll" },a) == "")
+}
+
+test "mask isolation uses the producer opacity" {
+    let p = Project { id:"demo", clips:[
+        Clip { id:"label", src:"letters", track:0, at:0, duration:10,
+            mask:"left", opacity:80, motion:[MotionKey { at:0, tx:10, opacity:20 }] }
+    ] }
+    let layer = selected_layers(p,"mask:label")
+    assert(layer.len() == 1 && layer[0].src == "left")
+    assert(layer[0].opacity == 100 && layer[0].motion[0].opacity == 100)
+    assert(layer[0].motion[0].tx == 10)
+}

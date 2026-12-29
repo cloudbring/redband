@@ -1,0 +1,161 @@
+namespace rb
+
+priv struct CachedFrame {
+    key: str
+    modified: i64
+    size: u64
+}
+
+// The frame namespace is disposable. Never sweep ingested media, generated
+// takes, saved projects, or user exports.
+priv fn cache_trim(limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frames: Vec<CachedFrame> = []
+    let bytes: u64 = 0
+    for file in std.sys.Fs.list("cache/frames")? {
+        let key = file.name.strip_suffix(".png") ?? ""
+        if !valid(key) || key.len() != 64 { continue }
+        let info = std.sys.Fs.stat("cache/frames/${file.name}")?
+        frames.push(CachedFrame { key:key.clone(), modified:info.modified.ns, size:info.len })
+        bytes += info.len
+    }
+    frames.sort_by_key { e => e.modified }
+    let count = frames.len()
+    for f in frames {
+        if bytes <= limit { break }
+        let root = "cache/frames/${f.key}"
+        std.sys.Fs.remove("$root.png")?
+        for ext in ["json","check"] { std.sys.Fs.remove("$root.$ext") ?? () }
+        bytes -= f.size
+        count -= 1
+    }
+    "{\"frames\":$count,\"bytes\":$bytes,\"evicted\":${frames.len() - count}}"
+}
+
+priv fn checked_png(root: str) -> bool needs { std.sys.Fs } {
+    let expected = std.sys.Fs.read_text("$root.check") ?? ""
+    expected.len() == 64 && (file_hash("$root.png") ?? "") == expected
+}
+
+priv fn shot_binary() -> str needs { std.sys.Env } {
+    std.os.env("REDBAND_SHOT") ?? "bloodshot"
+}
+
+priv fn shot_problem(out: std.sys.Output) -> str {
+    let detail = if out.stdout.is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+    "Bloodshot rejected this render. $detail"
+}
+
+@derive(std.Json)
+priv struct FrameReply {
+    version: u64 = 1
+    revision: u64
+    uri: str
+    details: str
+    frame: u64
+    rate: Vec<u64>
+    size: Vec<u64>
+    alpha: bool
+    path: str
+    recipe: str
+    inputs: Vec<FrameInput>
+    cached: bool
+}
+
+priv fn frame_reply(p: Project, frame: u64, scope: str, manifest: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let plan = shot_plan(p,frame,scope,false,0)
+    if plan.problem != "" { return error(plan.problem) }
+    let alpha = scope != "all"
+    let key = digest("shot-c5612c0-v1/${std.os.target_os()}/$frame/$alpha/${plan.doc}")
+    let root = "cache/frames/$key"
+    let cached = checked_png(root)
+    if !cached || (std.sys.Fs.read_text("$root.json") ?? "") != plan.doc {
+        std.sys.Fs.write_atomic("$root.json",plan.doc)?
+    }
+    if !cached && !manifest {
+        let args: Vec<str> = ["project","still","$root.json","--at","f$frame","-o","$root.part.png","--replace"]
+        if alpha { args.push("--transparent") }
+        let out = shot_run(args)?
+        if !success(out) { return error(shot_problem(out)) }
+        let hash = file_hash("$root.part.png")?
+        std.sys.Fs.rename("$root.part.png","$root.png")?
+        std.sys.Fs.write_atomic("$root.check",hash)?
+    }
+    std.json.encode(FrameReply {
+        revision:p.revision, uri:frame_uri(p,frame,scope), details:frame_details(p,scope), frame:frame
+        rate:[p.rate,p.denominator], size:[p.width,p.height], alpha:alpha
+        path:if manifest && !cached { "" } else { "$root.png" }
+        recipe:"$root.json", inputs:plan.inputs.clone(), cached:cached
+    })
+}
+
+priv fn frame_page(p: Project, spec: str, scope: str, mode: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let frames: Vec<u64> = []
+    for part in spec.split(",") {
+        let range = part.split(":")
+        let begin = number(range[0])
+        if range.len() > 2 || begin > 200000000 { return error("Expected frame numbers or START:END ranges.") }
+        let end = if range.len() == 2 { number(range[1]) } else { begin + 1 }
+        if end <= begin || end-begin > 256-frames.len() { return error("Request 1 to 256 frames per page.") }
+        for f in begin..end { frames.push(f) }
+    }
+    let replies: Vec<str> = []
+    for f in frames {
+        let reply = frame_reply(p,f,scope,mode == "manifest")?
+        if mode == "tree" && !reply.starts_with("{\"error\"") {
+            let problem = warm_inputs(p,reply)?
+            if problem != "" { return problem }
+        }
+        if reply.starts_with("{\"error\"") || (!spec.contains(":") && !spec.contains(",")) { return reply }
+        replies.push(move reply)
+    }
+    let page = std.text.join(replies,",")
+    "{\"version\":1,\"frames\":[$page]}"
+}
+
+priv fn pinned_frame(p: Project, uri: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let parts = uri.split("/")
+    if (parts.len() != 8 && parts.len() != 9) || parts[0] != "redband:" || parts[1] != "" || parts[2] != "project" || parts[3] != p.id
+        || parts[4] != "revisions" { return error("Invalid resource address for this project.") }
+    let n = number(parts[5])
+    if n > p.revision { return error("Unknown revision.") }
+    let saved = revision(n) ?? { return error("Revision unavailable.") }
+    if saved.id != p.id || saved.version != p.version || saved.revision != n { return error("Revision mismatch.") }
+    if parts.len() == 8 { return describe_item(saved,parts[6],parts[7]) }
+    if parts[6] != "frames" { return error("Expected a frame resource.") }
+    frame_reply(saved,number(parts[7]),parts[8],false)?
+}
+
+// The pinned Vulkan host can crash on NVIDIA when rendering luma mattes. A
+// failure happens in an isolated process, before publication. Retry only that
+// failure with Mesa's software Vulkan driver when available.
+priv fn shot_run(args: Vec<str>) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let result = run(shot_binary(),args)?
+    if success(result) || (!result.stdout.contains("blood crash: SIGSEGV") && !result.stderr.contains("blood crash: SIGSEGV")) {
+        return move result
+    }
+    let mesa = "/usr/share/vulkan/icd.d/lvp_icd.json"
+    if !std.sys.Fs.exists(mesa)? || (std.os.env("VK_DRIVER_FILES") ?? "") != "" { return move result }
+    let fallback: Vec<str> = ["VK_DRIVER_FILES=$mesa",shot_binary()]
+    fallback.append_cloned(args)
+    run("/usr/bin/env",fallback)?
+}
+
+// Generated links form a small DAG: composite → layer → mask → source.
+// Materialize intermediate pixels on request without embedding them in JSON.
+priv fn warm_inputs(p: Project, reply: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let obj = std.json.decode<FrameReply>(reply) ?? { return error("Missing frame recipe.") }
+    for item in obj.inputs {
+        let parts = item.uri.split("/")
+        if parts.len() != 9 { return error("Invalid frame dependency.") }
+        let child = frame_reply(p,number(parts[7]),parts[8],false)?
+        if child.starts_with("{\"error\"") { return child }
+        let problem = warm_inputs(p,child)?
+        if problem != "" { return problem }
+    }
+    ""
+}

@@ -1,0 +1,112 @@
+namespace rb
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn rpc_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn mcp_tools(id: str, reply: str) -> str {
+    let root = std.json.Cursor.new(reply)
+    let result = root.field("result") ?? { return rpc_error(id,-32001,"Check your grant and server.") }
+    let entries = result.decode<Vec<TransportOperation>>() ?? { return rpc_error(id,-32603,"Invalid command list.") }
+    let tools = Vec.new<str>()
+    for item in entries {
+        let description = std.json.encode("${item.permission} · ${item.name} ${item.usage}")
+        let args = "\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Positional arguments in order\"}"
+        let write = if transport_read(item.permission) { "" } else {
+            ",\"id\":{\"type\":\"string\",\"description\":\"Unique intent ID. Reuse only for an identical retry.\"},\"revision\":{\"type\":\"integer\",\"minimum\":0}"
+        }
+        let required = if transport_read(item.permission) { "[]" } else { "[\"revision\",\"id\"]" }
+        let schema = "{\"type\":\"object\",\"properties\":{$args$write},\"required\":$required,\"additionalProperties\":false}"
+        tools.push("{\"name\":${std.json.encode(item.name)},\"description\":$description,\"inputSchema\":$schema}")
+    }
+    rpc_result(id,"{\"tools\":[${std.text.join(tools,",")}]}")
+}
+
+@derive(std.Json)
+priv struct ToolArguments {
+    args: Vec<str> = []
+    id: str = ""
+    revision: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct ToolCall {
+    name: str
+    arguments: ToolArguments = ToolArguments {}
+}
+
+priv fn mcp_request(ep: Endpoint, token: str, line: str, mut ready: bool) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let doc = std.json.Doc.parse_with(line,std.json.ParseOptions { max_depth:32, surrogates:.Reject }) ?? {
+        return rpc_error("null",-32700,"Parse error.")
+    }
+    let root = doc.root()
+    let bad = rpc_error("null",-32600,"Invalid request.")
+    if !known_fields(root,["jsonrpc","id","method","params"]) { return bad }
+    let .Some(version) = root.get("jsonrpc") else { return bad }
+    let .Some(method) = root.get("method") else { return bad }
+    if (version.as_str() ?? "") != "2.0" || !method.is_str() { return bad }
+    // Notifications, including initialized and cancellation, never start work.
+    let .Some(value) = root.get("id") else { return "" }
+    if !value.is_str() && value.as_i64().is_none() { return bad }
+    let id = value.encode()
+    let verb = method.as_str() ?? ""
+    if verb == "initialize" {
+        ready = true
+        return rpc_result(id,"{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redband\",\"version\":\"1\"}}")
+    }
+    if verb == "ping" { return rpc_result(id,"{}") }
+    if !ready { return rpc_error(id,-32002,"Initialize first.") }
+    let call = ToolCall { name:"command.list" }
+    if verb == "tools/call" {
+        let invalid = rpc_error(id,-32602,"Check the tool name, args, revision and request ID.")
+        let .Some(params) = root.get("params") else { return invalid }
+        if !known_fields(params,["name","arguments","_meta"]) { return invalid }
+        if params.get("arguments") is .Some(args) {
+            if !known_fields(args,["id","revision","args"]) { return invalid }
+        }
+        call = std.json.decode<ToolCall>(params.encode()) ?? { return invalid }
+        if call.name == "" || (call.arguments.revision.is_some() && call.arguments.id == "") { return invalid }
+    } else if verb != "tools/list" {
+        return rpc_error(id,-32601,"Method not found.")
+    }
+    let request_id = if call.arguments.id == "" { random_hex(16)? } else { call.arguments.id.clone() }
+    let q = SocketRequest {
+        version:1, id:request_id, token:token.clone(), project:ep.project.clone()
+        op:call.name.clone(), args:call.arguments.args.clone(), revision:call.arguments.revision
+    }
+    let reply = exchange(ep,std.json.encode(q)) ?? {
+        return rpc_error(id,-32000,"Check the project server. Retry edits only with the same ID.")
+    }
+    if verb == "tools/list" { return mcp_tools(id,reply) }
+    let failed = if has_error(reply) { "true" } else { "false" }
+    rpc_result(id,"{\"isError\":$failed,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply)}}]}")
+}
+
+// Bound the line buffer, discard the rest of an oversized line, then resynchronize.
+priv fn mcp_loop(ep: Endpoint, token: str) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    let ready = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut chunk,8192)? == 0 { return 0 }
+        for b in chunk.view_of() {
+            if b != 10 {
+                if line.len() <= REQUEST_LIMIT { line.push_byte(b) }
+                continue
+            }
+            let reply = if line.len() > REQUEST_LIMIT {
+                rpc_error("null",-32600,"Request too large.")
+            } else {
+                mcp_request(ep,token,line.to_str() ?? "",mut ready)?
+            }
+            line.clear()
+            if reply != "" { std.sys.Stdio.write_out("$reply\n")? }
+        }
+    }
+}

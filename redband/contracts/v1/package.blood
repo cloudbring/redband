@@ -1,0 +1,5 @@
+Package {
+    name: "hosted.v1"
+    caps: []
+    test_caps: []
+}
