@@ -1,0 +1,142 @@
+namespace redband
+
+// One fixed, portable ten second cut. Inputs are immutable for a server session.
+priv struct Cut {
+    first: Vec<u8>
+    second: Vec<u8>
+    title: Vec<u8>
+    mask: Vec<u8>
+    revision: str
+}
+
+priv fn load() -> Cut needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.read("first.rgba")?
+    let b = std.sys.Fs.read("second.rgba")?
+    let title = std.sys.Fs.read("title.rgba")?
+    let mask = std.sys.Fs.read("mask.gray")?
+    assert(a.len() == 230400 && b.len() == a.len())
+    assert(title.len() == a.len() && mask.len() == 57600)
+    let inputs = std.bytes.Bytes.new()
+    inputs.push_str("redband-cut-v1")
+    inputs.push_bytes(a)
+    inputs.push_bytes(b)
+    inputs.push_bytes(title)
+    inputs.push_bytes(mask)
+    let revision = std.enc.hex_32(std.hash.blake3(inputs))
+    Cut { first: move a, second: move b, title: move title, mask: move mask, revision: move revision }
+}
+
+priv fn active(frame: u64) -> bool { frame >= 12 && frame < 24 }
+
+priv fn render(cut: Cut, kind: str, frame: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "cache/${cut.revision}-$kind-$frame.rgba"
+    if std.sys.Fs.exists(path)? {
+        return std.sys.Fs.read(path)?
+    }
+    std.sys.Stdio.write_err_bytes("render $kind $frame\n")?
+    let out = if kind == "node" {
+        cut.title.clone()
+    } else if kind == "base" {
+        if frame < 120 { cut.first.clone() } else { cut.second.clone() }
+    } else if kind == "layer" {
+        let pixels = render(cut, "node", frame)?
+        for p in 0..57600 {
+            if cut.mask[p] == 0 || !active(frame) { pixels[p * 4 + 3] = 0 }
+        }
+        move pixels
+    } else if kind == "group" {
+        let pixels = render(cut, "layer", frame)?
+        if active(frame) {
+            for x in 64..256 {
+                let at = (116 * 320 + x) * 4
+                pixels[at] = 255
+                pixels[at + 1] = 90
+                pixels[at + 2] = 72
+                pixels[at + 3] = 255
+            }
+        }
+        move pixels
+    } else {
+        let pixels = render(cut, "base", frame)?
+        if active(frame) {
+            let top = render(cut, "group", frame)?
+            for p in 0..57600 {
+                if top[p * 4 + 3] == 255 {
+                    for c in 0..3 { pixels[p * 4 + c] = top[p * 4 + c] }
+                }
+            }
+        }
+        move pixels
+    }
+    std.sys.Fs.write_atomic(path, out)?
+    move out
+}
+
+priv fn answer(cut: Cut, line: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fields = line.trim().split(" ")
+    let reply = std.bytes.Bytes.new()
+    if fields.len() != 3 { return move reply }
+    let kind = fields[1]
+    let frame = std.num.parse_u64(fields[2]) ?? 240
+    if frame >= 240 || (fields[0] != "raw" && fields[0] != "describe") { return move reply }
+    let sources = match kind {
+        "frame" => if active(frame) { "\"base $frame\",\"group $frame\"" } else { "\"base $frame\"" }
+        "group" => "\"layer $frame\""
+        "layer" => "\"node $frame\""
+        "node" => ""
+        "base" => ""
+        _ => { return move reply }
+    }
+    let image = render(cut, kind, frame)?
+    if fields[0] == "describe" {
+        let op = match kind {
+            "frame" => "source-over"
+            "group" => "underline at y116 x64..255 on frames 12..23"
+            "layer" => "binary mask.gray on frames 12..23"
+            "node" => "title.rgba"
+            _ => if frame < 120 { "first.rgba" } else { "second.rgba" }
+        }
+        reply.push_str("{\"revision\":\"${cut.revision}\",\"resource\":\"$kind $frame\",\"format\":\"rgba8\",\"size\":[320,180],\"fps\":24,\"operation\":\"$op\",\"inputs\":[$sources]}\n")
+    }
+    reply.push_bytes(image)
+    move reply
+}
+
+priv fn serve(cut: Cut, fd: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 128 {
+        if std.sys.Net.recv_upto(fd, mut line, 128 - line.len())? == 0 { return }
+        if line.view_of()[line.len() - 1] == 10 {
+            let response = answer(cut, line.to_str()?)?
+            std.sys.Net.send(fd, response)?
+            return
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "audio" { return edit(args[1])? }
+        let cut = load()?
+        if args.len() == 1 && args[0] == "pretend" {
+            pretend(cut)?
+            return 0
+        }
+        if args.len() == 2 && args[0] == "serve" {
+            let socket = std.sys.Unix.listen_with_mode(args[1], 8, 384)?
+            defer std.sys.Net.close_quiet(move socket)
+            loop {
+                let client = std.sys.Unix.accept(socket)?
+                defer std.sys.Net.close_quiet(move client)
+                serve(cut, client) ?? ()
+            }
+        }
+        let response = answer(cut, std.text.join(args, " "))?
+        if response.is_empty() { return 2 }
+        std.sys.Stdio.write_out(response)?
+        return 0
+    }
+}

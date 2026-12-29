@@ -1,0 +1,9 @@
+Package {
+    name: "probe"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["gtk_*", "g_file_test", "g_free", "g_str_has_suffix", "curl_easy_*", "fopen", "fclose"]
+        linux: Link { libs: ["gtk-3", "glib-2.0", "curl"] }
+    }
+    batches: [Batch { name: "probe", include: ["native/linux/*.blood"] }]
+}

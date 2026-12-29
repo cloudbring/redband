@@ -1,0 +1,677 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Redband · macOS and Linux beta estimates</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--foreground, #262327);
+        font: 14px/1.45 var(--font-sans, system-ui, sans-serif);
+      }
+      main {
+        max-width: 900px;
+        margin: auto;
+      }
+      button,
+      select {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+      }
+      button {
+        border: 1px solid var(--border, #aaa);
+        border-radius: 6px;
+        background: transparent;
+        padding: 5px 10px;
+      }
+      button:hover {
+        filter: brightness(1.2);
+      }
+      :focus-visible {
+        outline: 2px solid var(--ring, #7b85fa);
+        outline-offset: 3px;
+      }
+      .muted,
+      small {
+        color: var(--muted-foreground, #69696e);
+        font-size: 12px;
+      }
+      .row,
+      .bar,
+      .tools,
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .row,
+      .bar {
+        justify-content: space-between;
+      }
+      .studio {
+        --sun: #ffe8ab;
+        --sky: #e26045;
+        --dune: #8f3438;
+        --near: #42242e;
+        --ink: #201823;
+        --hot: #ff785d;
+        --line: #39383e;
+        background: #1b1b1f;
+        color: #f3f1ef;
+        border-radius: var(--radius, 12px);
+        padding: 16px;
+        margin: 8px 0 14px;
+        font-size: 12px;
+        color-scheme: dark;
+      }
+      .studio.b {
+        --sky: #6b78c1;
+        --sun: #f3dcdb;
+        --dune: #454273;
+        --near: #2b294d;
+        --ink: #19192a;
+      }
+      .bar {
+        padding-bottom: 12px;
+      }
+      .bar strong {
+        font-size: 14px;
+        letter-spacing: -0.4px;
+      }
+      .dot {
+        color: var(--hot);
+        font-size: 18px;
+      }
+      .bar span,
+      .dim {
+        color: #bfbcc8;
+      }
+      .mono,
+      .time,
+      .scale,
+      .amount {
+        font-family: var(--font-mono, ui-monospace, monospace);
+        font-variant-numeric: tabular-nums;
+      }
+      .work {
+        display: grid;
+        grid-template-columns: 1.2fr 1fr;
+        border-block: 1px solid var(--line);
+      }
+      .graph {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8%;
+        background: radial-gradient(#38373e 0.8px, transparent 1px) 0 0/14px
+          14px;
+        padding: 24px 4%;
+        min-height: 178px;
+      }
+      .stack {
+        display: grid;
+        gap: 22px;
+        width: 43%;
+      }
+      .node {
+        position: relative;
+        background: #29292f;
+        border: 1px solid #49484e;
+        border-radius: 8px;
+        box-shadow: 0 3px 6px #0003;
+        padding: 8px;
+        min-width: 0;
+      }
+      .node b,
+      .node span {
+        display: block;
+      }
+      .node span {
+        color: #c6c4cd;
+        font-size: 11px;
+        line-height: 1.35;
+      }
+      .node:after,
+      .chosen:before {
+        content: '';
+        position: absolute;
+        right: -4px;
+        top: calc(50% - 4px);
+        width: 7px;
+        height: 7px;
+        background: var(--hot);
+        border-radius: 50%;
+      }
+      .chosen:before {
+        left: -4px;
+      }
+      .chosen {
+        width: 45%;
+        border-color: var(--hot);
+      }
+      .wire {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      .preview {
+        border-left: 1px solid var(--line);
+        padding: 14px 0 12px 14px;
+        display: grid;
+        align-content: center;
+        gap: 8px;
+      }
+      .land {
+        display: block;
+        width: 100%;
+        background: var(--sky);
+        border-radius: 4px;
+        aspect-ratio: 16/9;
+      }
+      .node .land {
+        margin: 6px 0;
+      }
+      .studio button {
+        padding: 4px 9px;
+        border-color: #54525b;
+      }
+      .studio button[aria-pressed='true'],
+      .apply {
+        background: #f0ede9;
+        color: #201d21;
+        font-weight: 600;
+      }
+      .studio .apply {
+        margin-left: auto;
+      }
+      .studio button:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+      .time {
+        font-size: 11px;
+        color: #d4cfd9;
+      }
+      .track {
+        display: grid;
+        grid-template-columns: 59px 1fr;
+        gap: 4px 8px;
+        align-items: center;
+        padding-top: 12px;
+        position: relative;
+      }
+      .lane {
+        height: 25px;
+        background: #25252a;
+        border-radius: 4px;
+        display: flex;
+        gap: 2px;
+      }
+      .clip {
+        border-radius: 4px;
+        padding: 4px 6px;
+        overflow: hidden;
+        white-space: nowrap;
+        font-size: 11px;
+        line-height: 17px;
+      }
+      .scale {
+        display: flex;
+        justify-content: space-between;
+        color: #a3a1ab;
+        font-size: 11px;
+      }
+      .pin {
+        position: absolute;
+        left: calc(67px + (100% - 67px) * 0.38);
+        width: 1px;
+        background: var(--hot);
+        top: 27px;
+        bottom: -3px;
+        pointer-events: none;
+      }
+      .pin:before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: -4px;
+        border-top: 7px solid var(--hot);
+        border-inline: 4px solid transparent;
+      }
+      .actions {
+        margin-top: 14px;
+      }
+      #status {
+        color: #ccc9d1;
+        flex: 1;
+        min-width: 125px;
+      }
+      h2 {
+        font-size: 16px;
+        letter-spacing: -0.4px;
+        margin: 18px 0 3px;
+      }
+      p {
+        margin: 4px 0 10px;
+      }
+      .est {
+        display: grid;
+        gap: 9px;
+        margin-block: 14px 16px;
+      }
+      .effort {
+        display: grid;
+        grid-template-columns: 112px 1fr 82px;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+      }
+      .rail {
+        height: 16px;
+        border-radius: 3px;
+        background: var(--secondary, #eee);
+      }
+      .range {
+        background: var(--chart-4, #bc4932);
+        border-radius: 3px;
+        height: 100%;
+        width: var(--high);
+        position: relative;
+        isolation: isolate;
+      }
+      .range:after {
+        content: '';
+        position: absolute;
+        inset: 0 0 0 var(--low);
+        background: repeating-linear-gradient(
+          115deg,
+          #ffffff85 0 3px,
+          #ffffff30 3px 5px
+        );
+      }
+      .custom {
+        background: var(--chart-1, #767281);
+      }
+      .amount {
+        font-size: 12px;
+        text-align: right;
+      }
+      .tools {
+        gap: 14px;
+        margin: 12px 0;
+      }
+      label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+      }
+      select {
+        border: 1px solid var(--border, #ccc);
+        background: var(--card, #fafafa);
+        border-radius: 6px;
+        padding: 4px;
+      }
+      input {
+        width: 86px;
+        accent-color: var(--chart-1, #bc4932);
+      }
+      .result {
+        font-size: 20px;
+        letter-spacing: -0.6px;
+        font-weight: 650;
+      }
+      @media (max-width: 590px) {
+        .work {
+          grid-template-columns: 1fr;
+        }
+        .graph {
+          min-height: 154px;
+          padding-block: 14px;
+        }
+        .preview {
+          border: 0;
+          border-top: 1px solid var(--line);
+          padding: 12px 0 4px;
+        }
+        .preview > .land {
+          max-width: 318px;
+          justify-self: center;
+        }
+        .effort {
+          grid-template-columns: 87px 1fr 68px;
+          font-size: 12px;
+        }
+        .tools {
+          gap: 8px;
+        }
+        .stack {
+          gap: 10px;
+        }
+        .bar {
+          gap: 4px;
+        }
+        .actions {
+          align-items: start;
+        }
+        #status {
+          min-width: 100%;
+        }
+        .studio .apply {
+          margin-left: 0;
+        }
+        .graph .land {
+          max-width: 132px;
+          margin-inline: auto;
+        }
+        .track {
+          grid-template-columns: 45px 1fr;
+        }
+        .pin {
+          left: calc(53px + (100% - 53px) * 0.38);
+        }
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          color: var(--foreground, #dfdce5);
+        }
+        .muted,
+        small {
+          color: var(--muted-foreground, #aaa7b2);
+        }
+        select {
+          background: var(--card, #24242a);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="row">
+        <b>Take replacement demo</b
+        ><span class="muted">Interaction only · Fil defines screen layout</span>
+      </div>
+      <div class="studio" id="studio">
+        <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+          <defs>
+            <symbol id="scene" viewBox="0 0 320 180">
+              <rect width="320" height="180" fill="var(--sky)" />
+              <circle cx="202" cy="80" r="53" fill="var(--sun)" />
+              <path
+                fill="var(--dune)"
+                d="M0 118 62 100 91 104 124 94 151 99 184 88 210 97 260 71 320 69V180H0Z"
+              />
+              <path
+                fill="var(--near)"
+                d="M0 60 32 65 70 126 102 131 170 111 199 119 275 104 320 81V180H0Z"
+              />
+              <path
+                fill="var(--ink)"
+                d="M0 92 67 133 157 151 235 126 275 128 320 106V180H0Z"
+              />
+              <path
+                d="M192 126Q138 132 182 141T130 180H167Q227 150 190 141T192 126"
+                fill="var(--sun)"
+              />
+            </symbol>
+          </defs>
+        </svg>
+        <div class="bar">
+          <strong><i class="dot">▰</i> Redband</strong
+          ><span>Desert study / Shot 02</span
+          ><span class="time">24 fps · 10 s</span>
+        </div>
+        <div class="work">
+          <div class="graph">
+            <svg
+              class="wire"
+              aria-hidden="true"
+              viewBox="0 0 320 180"
+              preserveAspectRatio="none"
+            >
+              <path
+                d="M124 46 C176 46 144 90 198 90 M124 134 C176 134 144 90 198 90"
+                fill="none"
+                stroke="#ff785d"
+                stroke-width="1.5"
+              />
+            </svg>
+            <div class="stack">
+              <div class="node">
+                <b>Prompt</b><span>Sun over the pass</span>
+              </div>
+              <div class="node"><b>Reference</b><span>Ridge.png</span></div>
+            </div>
+            <div class="node chosen">
+              <b>Image</b
+              ><svg class="land" aria-hidden="true"><use href="#scene" /></svg
+              ><span id="take">Take A · Dawn</span>
+            </div>
+          </div>
+          <div class="preview">
+            <div class="row">
+              <b>Compare</b><span class="time">00:00:03:19</span>
+            </div>
+            <svg
+              class="land"
+              role="img"
+              aria-label="A sun above mountains and a winding road"
+            >
+              <use href="#scene" />
+            </svg>
+            <div class="tools" style="margin: 0; gap: 6px">
+              <button aria-pressed="true" id="a">A · Dawn</button
+              ><button aria-pressed="false" id="b">B · Dusk</button>
+            </div>
+          </div>
+        </div>
+        <div class="track">
+          <span></span>
+          <div class="scale">
+            <span>0s</span><span>2</span><span>4</span><span>6</span
+            ><span>8</span><span>10s</span>
+          </div>
+          <span class="dim">Title</span>
+          <div class="lane">
+            <span
+              class="clip"
+              style="margin-left: 8%; width: 27%; background: #544664"
+              >The pass</span
+            >
+          </div>
+          <span class="dim">Picture</span>
+          <div class="lane">
+            <span class="clip" style="width: 30%; background: #3c5368"
+              >01 Ridge</span
+            ><span
+              class="clip"
+              style="
+                width: 40%;
+                background: #733e38;
+                outline: 1px solid #ff8875;
+              "
+              id="cut"
+              >02 Dawn · A</span
+            ><span class="clip" style="width: 30%; background: #3c5368"
+              >03 Road</span
+            >
+          </div>
+          <span class="dim">Sound</span>
+          <div class="lane">
+            <span class="clip" style="width: 100%; background: #28504d"
+              >Valley ambience</span
+            >
+          </div>
+          <div class="pin"></div>
+        </div>
+        <div class="actions">
+          <span id="status" role="status">Take A is in the cut.</span
+          ><button class="apply" id="swap" disabled>Replace shot</button
+          ><button id="undo" disabled>Undo</button>
+        </div>
+      </div>
+      <h2>Phase 1 · macOS and Linux together</h2>
+      <p class="muted">
+        Estimated person-weeks before reserve. Stripes extend to the high
+        estimate.
+      </p>
+      <div class="est">
+        <div class="effort">
+          <span>Selective reuse</span>
+          <div class="rail">
+            <div class="range" style="--high: 75.47%; --low: 54.38%"></div>
+          </div>
+          <strong class="amount">87–160</strong>
+        </div>
+        <div class="effort">
+          <span>Custom build</span>
+          <div class="rail">
+            <div class="range custom" style="--high: 100%; --low: 55.66%"></div>
+          </div>
+          <strong class="amount">118–212</strong>
+        </div>
+      </div>
+      <div class="tools">
+        <label
+          >Engineers
+          <select id="team">
+            <option>1</option>
+            <option selected>2</option>
+            <option>3</option>
+          </select></label
+        >
+        <label
+          >Focus
+          <input
+            type="range"
+            id="focus"
+            min="50"
+            max="100"
+            value="80"
+            step="5"
+          /><output id="pct">80%</output></label
+        >
+        <label
+          >Reserve
+          <input
+            type="range"
+            id="reserve"
+            min="0"
+            max="60"
+            value="25"
+            step="5"
+          /><output id="pad">25%</output></label
+        >
+      </div>
+      <div class="row">
+        <output class="result" id="weeks" aria-live="polite">68–125 weeks</output
+        ><b>31–52 person-weeks saved</b>
+      </div>
+      <p class="muted" id="explain">
+        Calendar weeks include reserve. Both desktops, headless control, disk
+        caching and hosted API contracts are included. Windows, later editors
+        and the optional Fil converter are separate.
+      </p>
+      <h2>Phase 2 · Hosted Blood service</h2>
+      <p>
+        <b>30–58 additional person-weeks</b> before reserve for managed
+        generation, token sales, subscriptions and preview sharing.
+        Optional YouTube publishing adds 3–6 person-weeks.
+      </p>
+    </main>
+    <script>
+      const el = (id) => document.getElementById(id);
+      let view = 'a',
+        active = 'a';
+      const historyStack = [];
+      function refresh() {
+        const dusk = view === 'b';
+        el('studio').classList.toggle('b', dusk);
+        el('a').setAttribute('aria-pressed', !dusk);
+        el('b').setAttribute('aria-pressed', dusk);
+        el('take').textContent = dusk ? 'Take B · Dusk' : 'Take A · Dawn';
+        el('cut').textContent = active === 'a' ? '02 Dawn · A' : '02 Dusk · B';
+        el('status').textContent =
+          view === active
+            ? 'Take ' + active.toUpperCase() + ' is in the cut.'
+            : 'Previewing ' +
+              view.toUpperCase() +
+              '. Take ' +
+              active.toUpperCase() +
+              ' stays in the cut.';
+        el('swap').disabled = view === active;
+        el('undo').disabled = !historyStack.length;
+      }
+      for (const key of ['a', 'b'])
+        el(key).onclick = () => {
+          view = key;
+          refresh();
+        };
+      el('swap').onclick = () => {
+        historyStack.push(active);
+        active = view;
+        refresh();
+      };
+      el('undo').onclick = () => {
+        active = historyStack.pop();
+        view = active;
+        refresh();
+      };
+      function calc() {
+        const team = Number(el('team').value),
+          focus = Number(el('focus').value),
+          reserve = Number(el('reserve').value);
+        el('pct').value = focus + '%';
+        el('pad').value = reserve + '%';
+        const weekFactor = (100 + reserve) / (team * focus);
+        el('weeks').value =
+          Math.round(87 * weekFactor) +
+          '–' +
+          Math.round(160 * weekFactor) +
+          ' weeks';
+      }
+      el('team').onchange = () => {
+        el('focus').value = [0, 85, 80, 75][el('team').value];
+        calc();
+      };
+      el('focus').oninput = el('reserve').oninput = calc;
+      function connectPorts() {
+        const wire = document.querySelector('.wire');
+        const box = wire.getBoundingClientRect();
+        const target = document
+          .querySelector('.chosen')
+          .getBoundingClientRect();
+        const endX = target.left - box.left,
+          endY = target.top + target.height / 2 - box.top;
+        wire.setAttribute('viewBox', '0 0 ' + box.width + ' ' + box.height);
+        wire.querySelector('path').setAttribute(
+          'd',
+          Array.from(document.querySelectorAll('.stack .node'), (node) => {
+            const rect = node.getBoundingClientRect();
+            const x = rect.right - box.left,
+              y = rect.top + rect.height / 2 - box.top,
+              middle = (x + endX) / 2;
+            return ['M', x, y, 'C', middle, y, middle, endY, endX, endY].join(
+              ' ',
+            );
+          }).join(' '),
+        );
+      }
+      const resize = new ResizeObserver(connectPorts);
+      document
+        .querySelectorAll('.graph,.node')
+        .forEach((n) => resize.observe(n));
+      refresh();
+      calc();
+      connectPorts();
+    </script>
+  </body>
+</html>

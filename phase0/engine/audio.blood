@@ -1,0 +1,20 @@
+namespace redband
+
+// The fixture has one ten-second audio clip with a two-second fade-in.
+// Fil keeps fadeIn on the left clip and caps it at half the clip duration.
+priv fn edit(action: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if action != "split" && action != "undo" && action != "original" { return 2 }
+    let fade: u64 = if action == "split" { 24000 } else { 96000 }
+    let pcm = std.sys.Fs.read("tone.pcm")?
+    assert(pcm.len() == 960000)
+    for n in 0..fade {
+        let bits = std.bytes.load_u16_le(pcm, n * 2).to_i64()
+        let sample = if bits < 32768 { bits } else { bits - 65536 }
+        let scaled = sample * n.to_i64() / fade.to_i64()
+        let value = if scaled < 0 { scaled + 65536 } else { scaled }
+        pcm[n * 2] = (value % 256).to_u8()
+        pcm[n * 2 + 1] = (value / 256).to_u8()
+    }
+    std.sys.Fs.write_atomic("audio.pcm", pcm)?
+    0
+}

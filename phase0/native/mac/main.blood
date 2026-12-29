@@ -1,0 +1,32 @@
+namespace apple
+
+pub fn main() -> u8 fails { std.sys.IoError, ui.desktop.CredentialError, ui.desktop.Error } {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host, Cocoa, Session, ui.desktop.DesktopSys, ui.desktop.Host.Live,
+            ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live
+        } {
+            let args = std.os.args()
+            if args.len() != 1 { return 2 }
+            if args[0] == "credential" {
+                let account = "fixture-${std.sys.Process.pid()}"
+                let service_name = "redband.phase0"
+                ui.desktop.CredentialHost.set(service_name, account, "synthetic-phase-zero")?
+                let result = ui.desktop.CredentialHost.get(service_name, account) ?? []
+                ui.desktop.CredentialHost.delete(service_name, account)?
+                assert(result == std.bytes.of_str("synthetic-phase-zero"))
+                std.sys.Stdio.write_out("Synthetic credential retrieved and removed.\n")?
+            } else if args[0] == "https" {
+                https()?
+            } else if args[0] == "pick" {
+                let token = Cocoa.pool()
+                defer Cocoa.pop(token)
+                app()
+                let options = ui.desktop.OpenFileOptions { title: .Some("Redband fixture"), allowed_extensions: ["png"] }
+                let .Some(files) = ui.desktop.open_files(options)? else { return 4 }
+                assert(files.len() == 1 && files[0].ends_with("/card.png"))
+            } else { return 2 }
+            return 0
+        }
+    }
+}
