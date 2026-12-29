@@ -1,0 +1,108 @@
+namespace apple
+
+// Test-only URLSession delegate. Trust the ephemeral fixture via a per-challenge
+// anchor. Never write trust settings or change the user's certificate store.
+priv extern service Session {
+    fn allocate(base: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn add(cls: u64, sel: u64, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn register(cls: u64) = "objc_registerClassPair"
+    @c_symbol("rb_challenge")
+    fn challenge() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("rb_receive")
+    fn receive() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @indirect fn complete(fp: u64, block: u64, disposition: u64, credential: u64)
+    fn cert(allocator: u64, bytes: u64) -> u64 = "SecCertificateCreateWithData"
+    fn anchors(trust: u64, list: u64) -> i32 = "SecTrustSetAnchorCertificates"
+    fn only(trust: u64, local: u8) -> i32 = "SecTrustSetAnchorCertificatesOnly"
+    fn evaluate(trust: u64, error: u64) -> u8 = "SecTrustEvaluateWithError"
+    fn release(value: u64) = "CFRelease"
+    fn pause(us: u32) -> i32 = "usleep"
+}
+
+priv fn string(s: std.ffi.CStr) -> u64 needs { Cocoa } {
+    Cocoa.one(Cocoa.cls(c"NSString"), Cocoa.sel(c"stringWithUTF8String:"), s.as_ptr())
+}
+
+priv fn data(name: std.ffi.CStr) -> u64 needs { Cocoa } {
+    Cocoa.one(Cocoa.cls(c"NSData"), Cocoa.sel(c"dataWithContentsOfFile:"), string(name))
+}
+
+@c_fn("rb_challenge")
+pub fn challenge(_obj: u64, _cmd: u64, _session: u64, request: u64, block: u64) {
+    provide { std.Unsafe } {
+        provide { Cocoa, Session } {
+            // Apple block ABI, 64-bit invoke pointer at byte offset 16.
+            let call = std.ffi.Ptr.from_raw<u64>(block).read_at(2)
+            let space = Cocoa.get(request, Cocoa.sel(c"protectionSpace"))
+            let trust = Cocoa.get(space, Cocoa.sel(c"serverTrust"))
+            let cert = Session.cert(0, data(c"ca.der"))
+            if cert != 0 {
+                defer Session.release(cert)
+                let list = Cocoa.one(Cocoa.cls(c"NSArray"), Cocoa.sel(c"arrayWithObject:"), cert)
+                if trust != 0 && Session.anchors(trust, list) == 0 && Session.only(trust, 1) == 0 &&
+                    Session.evaluate(trust, 0) != 0 {
+                    let cred = Cocoa.one(Cocoa.cls(c"NSURLCredential"), Cocoa.sel(c"credentialForTrust:"), trust)
+                    Session.complete(call, block, 0, cred)
+                    return
+                }
+            }
+            Session.complete(call, block, 2, 0)
+        }
+    }
+}
+
+@c_fn("rb_receive")
+pub fn receive(_obj: u64, _cmd: u64, _session: u64, _task: u64, bytes: u64) {
+    provide { Cocoa } {
+        let file = Cocoa.one(Cocoa.cls(c"NSFileHandle"), Cocoa.sel(c"fileHandleForWritingAtPath:"), string(c"response.bin"))
+        let _ = Cocoa.get(file, Cocoa.sel(c"seekToEndOfFile"))
+        let _ = Cocoa.one(file, Cocoa.sel(c"writeData:"), bytes)
+        let _ = Cocoa.get(file, Cocoa.sel(c"closeFile"))
+    }
+}
+
+priv fn request(session: u64, post: bool) -> u64 needs { Cocoa, Session } {
+    let url = Cocoa.one(Cocoa.cls(c"NSURL"), Cocoa.sel(c"URLWithString:"), string(c"https://127.0.0.1:18443/media"))
+    let req = Cocoa.one(Cocoa.cls(c"NSMutableURLRequest"), Cocoa.sel(c"requestWithURL:"), url)
+    if post {
+        let _ = Cocoa.one(req, Cocoa.sel(c"setHTTPMethod:"), string(c"POST"))
+        let _ = Cocoa.one(req, Cocoa.sel(c"setHTTPBody:"), data(c"card.png"))
+    }
+    let task = Cocoa.one(session, Cocoa.sel(c"dataTaskWithRequest:"), req)
+    assert(task != 0)
+    let _ = Cocoa.get(task, Cocoa.sel(c"resume"))
+    for _i in 0..600 {
+        if Cocoa.get(task, Cocoa.sel(c"state")) == 3 { break }
+        let _ = Session.pause(10000)
+    }
+    assert(Cocoa.get(task, Cocoa.sel(c"state")) == 3)
+    let err = Cocoa.get(task, Cocoa.sel(c"error"))
+    if err != 0 { return Cocoa.get(err, Cocoa.sel(c"code")) }
+    let resp = Cocoa.get(task, Cocoa.sel(c"response"))
+    assert(Cocoa.get(resp, Cocoa.sel(c"statusCode")) == 200)
+    0
+}
+
+priv fn https() needs { Cocoa, Session, std.sys.Fs } fails { std.sys.IoError } {
+    let token = Cocoa.pool()
+    defer Cocoa.pop(token)
+    let cls = Cocoa.cls(c"NSURLSession")
+    let untrusted = request(Cocoa.get(cls, Cocoa.sel(c"sharedSession")), false)
+    // NSURLErrorServerCertificateUntrusted or NSURLErrorSecureConnectionFailed.
+    assert(untrusted == 18446744073709550414 || untrusted == 18446744073709550416)
+    let handler = Session.allocate(Cocoa.cls(c"NSObject"), c"RedbandTestDelegate", 0)
+    assert(handler != 0)
+    assert(Session.add(handler, Cocoa.sel(c"URLSession:didReceiveChallenge:completionHandler:"),
+        Session.challenge().raw(), c"v@:@@@?") != 0)
+    assert(Session.add(handler, Cocoa.sel(c"URLSession:dataTask:didReceiveData:"),
+        Session.receive().raw(), c"v@:@@@") != 0)
+    Session.register(handler)
+    let delegate = Cocoa.get(handler, Cocoa.sel(c"new"))
+    let config = Cocoa.get(Cocoa.cls(c"NSURLSessionConfiguration"), Cocoa.sel(c"ephemeralSessionConfiguration"))
+    let session = Cocoa.three(cls, Cocoa.sel(c"sessionWithConfiguration:delegate:delegateQueue:"), config, delegate, 0)
+    assert(request(session, true) == 0)
+    std.sys.Fs.write("response.bin", [])?
+    assert(request(session, false) == 0)
+    let _ = Cocoa.get(session, Cocoa.sel(c"finishTasksAndInvalidate"))
+    assert(std.sys.Fs.read("response.bin")? == std.sys.Fs.read("card.png")?)
+}

@@ -1,0 +1,66 @@
+namespace probe
+
+priv extern service Native {
+    fn gtk(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    fn chooser(title: std.ffi.CStr, parent: u64, action: i32, accept: u64, cancel: u64) -> u64 = "gtk_file_chooser_native_new"
+    fn run(dialog: u64) -> i32 = "gtk_native_dialog_run"
+    fn selected(dialog: u64) -> u64 = "gtk_file_chooser_get_filename"
+    fn exists(path: u64, flags: i32) -> i32 = "g_file_test"
+    fn suffix(path: u64, ending: std.ffi.CStr) -> i32 = "g_str_has_suffix"
+    fn free(p: u64) = "g_free"
+    fn curl() -> u64 = "curl_easy_init"
+    fn option(c: u64, key: i32, value: u64) -> i32 = "curl_easy_setopt"
+    fn string(c: u64, key: i32, value: std.ffi.CStr) -> i32 = "curl_easy_setopt"
+    fn bytes(c: u64, key: i32, @ptr value: [u8]) -> i32 = "curl_easy_setopt"
+    fn perform(c: u64) -> i32 = "curl_easy_perform"
+    fn cleanup(c: u64) = "curl_easy_cleanup"
+    fn file(name: std.ffi.CStr, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn close(f: u64) -> i32 = "fclose"
+}
+
+// libcurl's variadic option ABI here is specific to Linux x86-64.
+priv fn request(body: Vec<u8>, trusted: bool) -> i32 needs { Native } {
+    let c = Native.curl()
+    assert(c != 0)
+    defer Native.cleanup(c)
+    let file = Native.file(c"response.bin", c"wb")
+    assert(file != 0)
+    defer { let _ = Native.close(file) }
+    assert(Native.string(c, 10002, c"https://127.0.0.1:18443/media") == 0)
+    assert(Native.string(c, 10004, c"") == 0)
+    assert(Native.option(c, 13, 5) == 0)
+    assert(Native.option(c, 45, 1) == 0)
+    assert(Native.option(c, 10001, file) == 0)
+    if trusted { assert(Native.string(c, 10065, c"ca.pem") == 0) }
+    if body.len() > 0 {
+        assert(Native.option(c, 60, body.len()) == 0)
+        assert(Native.bytes(c, 10165, body) == 0)
+    }
+    Native.perform(c)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Native } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        if args[0] == "pick" {
+            if Native.gtk(0, 0) == 0 { return 3 }
+            let d = Native.chooser(c"Redband fixture", 0, 0, 0, 0)
+            if Native.run(d) != -3 { return 4 }
+            let name = Native.selected(d)
+            if name == 0 { return 5 }
+            defer Native.free(name)
+            assert(Native.exists(name, 1) != 0 && Native.suffix(name, c"/card.png") != 0)
+        } else if args[0] == "credential" {
+            let secret = std.sys.Stdio.read_all_bytes(128)?
+            if (secret.to_str() ?? "") != "synthetic-phase-zero" { return 6 }
+        } else if args[0] == "https" {
+            let media = std.sys.Fs.read("card.png")?
+            assert(request([], false) == 60)
+            assert(request(media, true) == 0)
+            assert(request([], true) == 0)
+            assert(std.sys.Fs.read("response.bin")? == media)
+        } else { return 2 }
+        return 0
+    }
+}

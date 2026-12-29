@@ -1,0 +1,18 @@
+namespace apple
+
+// Apple Silicon Objective-C calls below have only pointer/integer arguments.
+priv extern service Cocoa {
+    fn cls(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn get(obj: u64, selector: u64) -> u64 = "objc_msgSend"
+    fn one(obj: u64, selector: u64, a: u64) -> u64 = "objc_msgSend"
+    fn three(obj: u64, selector: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(token: u64) = "objc_autoreleasePoolPop"
+}
+
+priv fn app() needs { Cocoa } {
+    let app = Cocoa.get(Cocoa.cls(c"NSApplication"), Cocoa.sel(c"sharedApplication"))
+    let _ = Cocoa.one(app, Cocoa.sel(c"setActivationPolicy:"), 0)
+    let _ = Cocoa.get(app, Cocoa.sel(c"finishLaunching"))
+}

@@ -1,0 +1,16 @@
+namespace redband
+
+// One approved fixture operation. A provider must honor this key or support
+// status lookup. There is no safe automatic resubmit otherwise.
+priv fn pretend(cut: Cut) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let key = "pretend-${cut.revision}-12"
+    let path = "cache/$key.done"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.write_out("$key\n")?
+        let receipt = std.sys.Stdio.read_all_bytes(256)?
+        assert(receipt.to_str()? == "accepted $key")
+        std.sys.Fs.write_atomic(path, receipt)?
+    }
+    let pixels = render(cut, "frame", 12)?
+    std.sys.Stdio.write_out(pixels)?
+}

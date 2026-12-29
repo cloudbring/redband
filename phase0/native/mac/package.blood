@@ -1,0 +1,13 @@
+Package {
+    name: "apple"
+    caps: [.Env, .Fs, .Stdio, .Process]
+    deps: [Dep { name: "ui.desktop", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "objc_*", "sel_registerName", "class_addMethod", "rb_*", "@indirect",
+            "SecTrust*", "SecCertificateCreateWithData", "CFRelease", "usleep"
+        ]
+        macos: Link { frameworks: ["Foundation", "Security", "AppKit"] }
+    }
+    batches: [Batch { name: "apple", include: ["native/mac/*.blood"] }]
+}

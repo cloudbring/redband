@@ -1,0 +1,5 @@
+Package {
+    name: "redband"
+    caps: [.Fs, .Net, .Stdio, .Env]
+    batches: [Batch { name: "redband", include: ["engine/*.blood"] }]
+}
