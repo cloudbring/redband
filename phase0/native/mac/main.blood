@@ -22,9 +22,18 @@ pub fn main() -> u8 fails { std.sys.IoError, ui.desktop.CredentialError, ui.desk
                 let token = Cocoa.pool()
                 defer Cocoa.pop(token)
                 app()
-                let options = ui.desktop.OpenFileOptions { title: .Some("Redband fixture"), allowed_extensions: ["png"] }
+                let expected = std.path.resolve("card.png")?
+                let original = std.sys.Fs.read(expected)?
+                let options = ui.desktop.OpenFileOptions {
+                    title: .Some("Redband fixture"),
+                    directory: .Some(std.path.resolve(".")?),
+                    allowed_extensions: ["png"]
+                }
                 let .Some(files) = ui.desktop.open_files(options)? else { return 4 }
-                assert(files.len() == 1 && files[0].ends_with("/card.png"))
+                if files.len() != 1 || std.path.resolve(files[0])? != expected { return 5 }
+                let bytes = std.sys.Fs.read(files[0])?
+                if bytes.is_empty() || bytes != original { return 6 }
+                std.sys.Stdio.write_out("Selected and read card.png (${bytes.len()} bytes).\n")?
             } else { return 2 }
             return 0
         }

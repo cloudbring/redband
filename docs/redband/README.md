@@ -15,7 +15,7 @@ Decision draft · 29 December 2026 · Fil [53af51c](https://github.com/cloudbrin
 
 **What “strictly Blood” means here.** All new shipping application code, the native GUI, workers, APIs and hosted backend use Blood. [Blood UI](https://github.com/anomalyco/blood/blob/8a0933c/pkg/ui/package.blood) and [Bloodshot](https://github.com/anomalyco/bloodshot/blob/a15d4db/src/package.blood) already link native dependencies. Allow those, OS APIs called from Blood and required codecs. No React, WebView, Node or Python application service. The HTML review file is a planning aid.
 
-**[Phase 0 results](phase0.md).** The pinned Bloodshot build passed resident preview and layered export with audio on both systems. Verify Linux playback on physical hardware and complete the Mac picker check before expanding the editor. [Run the probes](../../phase0/README.md).
+**[Phase 0 results](phase0.md).** The pinned Bloodshot build passed resident preview and layered export with audio on both systems. Linux playback passed on physical audio hardware and the Mac picker returned the expected PNG. Next, test a bounded frame queue in the native editor. [Run the probes](../../phase0/README.md).
 
 ## Fil is the UI reference
 
