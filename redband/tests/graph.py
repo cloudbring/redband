@@ -9,6 +9,7 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+import time
 
 binary = Path(sys.argv[1]).resolve()
 env = {**os.environ, "REDBAND_PRETEND": "1"}
@@ -107,14 +108,16 @@ def local():
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     posts = []
+    bodies = []
+    gets = []
     mode = "ok"
 
     def log_message(self, *args):
         pass
 
-    def respond(self, data):
+    def respond(self, data, code=200):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -122,34 +125,59 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.posts.append(self.path)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.bodies.append(data)
         image = base64.b64encode(Path("../ref.png").read_bytes()).decode()
         if self.path == "/v1beta/interactions":
             assert self.headers["x-goog-api-key"] == marker
             assert data["input"][1]["data"] == image and data["store"] is False
             return self.respond({"usage": {"total_input_tokens": 400,
                                             "output_tokens_by_modality": [{"modality": "image", "tokens": 1120}]},
-                                 "steps": [{"content": [{"type": "image", "data": image}]}]})
+                                 "steps": [{"content": [{"type": "text", "text": "first"}]},
+                                           {"content": [{"type": "text", "text": "then"},
+                                                        {"type": "image", "data": image}]}]})
         assert self.headers["Authorization"] == f"Bearer {marker}"
+        if self.path == "/v1/images/generations":
+            assert "images" not in data
+            return self.respond({"data": [{"b64_json": image}]})
         if self.path == "/v1/images/edits":
             assert data["images"][0]["image_url"] == "data:image/png;base64," + image
             if self.mode == "error":
                 return self.respond({"error": {"message": marker}})
-            if self.mode == "interrupted":
+            if self.mode == "rejected":
+                return self.respond({"error": {"message": marker}}, 401)
+            if self.mode in ("interrupted", "timeout"):
+                if self.mode == "timeout":
+                    time.sleep(2.5)
                 self.close_connection = True
                 return
+            if self.mode == "over":
+                return self.respond({"data": [{"b64_json": image}],
+                                     "usage": {"input_tokens_details": {"text_tokens": 60},
+                                               "output_tokens": 10000}})
             return self.respond({"data": [{"b64_json": image}],
                                  "usage": {"input_tokens_details": {"text_tokens": 60, "image_tokens": 0},
                                            "output_tokens": 1300}})
-        assert self.path == "/image-to-video/kling-3.0"
-        assert data["contents"][1]["type"] == "first_frame"
-        return self.respond({"code": 0, "data": {"id": "job1"}})
+        if self.path == "/image-to-video/kling-3.0":
+            assert data["contents"][1]["type"] == "first_frame"
+        else:
+            assert self.path == "/text-to-video/kling-3.0"
+            assert data["settings"]["aspect_ratio"] == "16:9"
+        return self.respond({"code": 1300 if self.mode == "blocked" else 0, "data": {"id": "job1"}})
 
     def do_GET(self):
+        self.gets.append(self.path)
         if self.path == "/tasks?task_ids=job1":
             assert self.headers["Authorization"] == f"Bearer {marker}"
+            if self.mode == "transient":
+                return self.respond({"message": marker}, 503)
+            if self.mode == "wrong-task":
+                return self.respond({"code": 0, "data": [{"id": "other", "status": "failed"}]})
+            if self.mode == "processing":
+                return self.respond({"code": 0, "data": [{"id": "job1", "status": "processing"}]})
             return self.respond({"code": 0, "data": [{"id": "job1", "status": "succeeded",
                                  "billing": [{"charge_type": "unit", "package_type": "video", "amount": "3"}],
-                                 "outputs": [{"url": "/results/job1.mp4"}]}]})
+                                 "outputs": [{"type": "thumbnail", "url": "/unapproved"},
+                                             {"type": "video", "url": "/results/job1.mp4"}]}]})
         assert self.path == "/results/job1.mp4" and "Authorization" not in self.headers
         self.respond(Path("../test.mp4").read_bytes())
 
@@ -171,23 +199,112 @@ def https(root):
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for mode, expected in [("error", "failed"), ("interrupted", "check-run")]:
+            # The broker rejects a permissive key, or an accidental live secret
+            # in a directory supplied to the fixture, before network access.
+            key = root / "openai.key"
+            key.chmod(0o644)
+            assert rb("node.quote", "a")["steps"][0]["missing_key"]
+            key.chmod(0o600)
+            key.write_text("not-a-fixture-key")
+            assert rb("node.quote", "a")["steps"][0]["missing_key"]
+            key.write_text(marker)
+            q = rb("node.quote", "a")
+            ref = next(a for a in rb("project.get")["assets"] if a["id"] == "ref")
+            path = Path(ref["path"])
+            original = path.read_bytes()
+            path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            confirm(q, fail=True)
+            path.write_bytes(original)
+            env["REDBAND_FIXTURE_PORT"] = "9999" if server.server_port != 9999 else "9998"
+            confirm(q, fail=True)
+            env["REDBAND_FIXTURE_PORT"] = str(server.server_port)
+            rb("node.deny", q["id"])
+            assert not Fixture.posts
+
+            for mode, expected in [("error", "failed"), ("rejected", "failed"),
+                                   ("interrupted", "check-run"), ("timeout", "check-run")]:
                 Fixture.mode = mode
-                q = rb("node.quote", "a")
+                q = rb("node.quote", "v")
                 confirm(q)
                 assert status(q)["state"] == expected, status(q)
                 confirm(q, fail=True)
                 rb("node.poll", q["id"])
-            assert len(Fixture.posts) == 2
+                assert status(q)["reserved"] == (6 if expected == "check-run" else 0)
+                if expected == "check-run":
+                    rb("node.reconcile", q["id"], "poll", fail=True)
+                    actual = 0 if mode == "interrupted" else 4
+                    rb("node.reconcile", q["id"], "settle", actual)
+                    receipt = status(q)
+                    assert (receipt["settled"], receipt["reserved"], receipt["state"]) == (actual, 0, "reconciled")
+                    rb("node.reconcile", q["id"], "settle", actual, fail=True)
+            assert len(Fixture.posts) == 4
+
             Fixture.mode = "ok"
             q = rb("node.quote", "v")
+            assert [s["node"] for s in q["outbound"]] == ["a", "b", "v"]
+            assert q["outbound"][0]["files"] == [{"asset": "ref", "mime": "image/png",
+                                                    "blake3": ref["hash"], "bytes": len(original), "deferred": False}]
+            assert q["outbound"][1]["files"][0]["deferred"]
             confirm(q)
             assert status(q)["state"] == "pending", status(q)
+            assert len(Fixture.posts) == 7
+            for step, route, sent in zip(q["outbound"], Fixture.posts[-3:], Fixture.bodies[-3:]):
+                assert step["destination"] == f"https://127.0.0.1:{server.server_port}{route}"
+                body = step["body_template"]
+                for item in step["files"]:
+                    body = body.replace("<base64:" + item["asset"] + ">", base64.b64encode(original).decode())
+                assert json.loads(body) == sent
+
+            rb("node.cancel", q["id"])
+            assert rb("node.poll", q["id"])["state"] == "cancelled"
+            assert not Fixture.gets
+            Fixture.mode = "transient"
+            rb("node.reconcile", q["id"], "poll")
+            for mode in ("processing", "wrong-task"):
+                Fixture.mode = mode
+                rb("node.poll", q["id"])
+                assert status(q)["reserved"] == 42 and status(q)["state"] == "pending"
+            Fixture.mode = "ok"
             rb("node.poll", q["id"])
             assert status(q)["state"] == "complete", status(q)
             assert rb("node.quote", "v")["max_cents"] == 0
-            assert len(Fixture.posts) == 5
+            assert len(Fixture.posts) == 7 and len(Fixture.gets) == 5
             assert status(q)["settled"] == 50 and status(q)["estimated_steps"] == 0, status(q)
+            rb("node.reconcile", q["id"], "poll", fail=True)
+            # A cached upstream take exposes its final byte hash even though
+            # the recipe used a deferred reference when first requested.
+            fresh = rb("node.quote", "v", "new")
+            assert len(fresh["outbound"]) == 1
+            assert fresh["outbound"][0]["files"][0]["blake3"] == ref["hash"]
+            rb("node.deny", fresh["id"])
+
+            Fixture.mode = "over"
+            rb("node.set", "p", "different")
+            q = rb("node.quote", "v")
+            confirm(q)
+            assert status(q)["state"] == "over-estimate" and status(q)["reserved"] == 0
+            assert len(Fixture.posts) == 8
+            node("simple", "image", "No attachments")
+            node("textvideo", "video", "No first frame")
+            Fixture.mode = "ok"
+            q = rb("node.quote", "simple")
+            # Fail the local probe after HTTPS has succeeded. Restore it, then
+            # recover the received file with credentials and network disabled.
+            saved_path = env["PATH"]
+            env["PATH"] = str(root / "no-probe")
+            confirm(q, fail=True)
+            env["PATH"] = saved_path
+            assert status(q)["state"] == "received"
+            env["REDBAND_PRETEND"] = ""
+            rb("node.poll", q["id"])
+            assert status(q)["state"] == "complete" and status(q)["estimated_steps"] == 1
+            env["REDBAND_PRETEND"] = "https"
+            Fixture.mode = "blocked"
+            q = rb("node.quote", "textvideo")
+            confirm(q)
+            assert status(q)["state"] == "failed" and status(q)["reserved"] == 0
+            assert len(Fixture.posts) == 10
+            assert not list(Path("jobs").glob("*.request"))
             for f in Path(".").rglob("*"):
                 if f.is_file():
                     assert marker.encode() not in f.read_bytes(), f

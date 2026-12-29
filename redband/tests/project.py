@@ -45,6 +45,9 @@ def exercise():
     call("story.compose",json.dumps(story))
     assert call("node.get","brief_one")["text"] == "The signed chart"
     assert call("node.get","art_one")["selected"] == "art"
+    call("clip.replace","panel_one","cam")
+    assert next(c for c in call("project.get")["clips"] if c["id"] == "panel_one")["node"] == ""
+    call("undo")
     call("clip.split","panel_one","36","two")
     assert call("project.get")["clips"][-1]["motion"][0]["at"] == -12
     call("undo")
@@ -67,6 +70,18 @@ def exercise():
     probe = json.loads(sp.check_output(["ffprobe","-v","error","-show_streams","-of","json",movie["path"]]))
     assert {s['codec_type'] for s in probe['streams']} == {'audio','video'}
     assert all(abs(float(s["duration"])-4) < 1/24 for s in probe["streams"]), probe
+    # The alternate stem uses the same picture cache, with explicit source
+    # selection on the export. An invalid envelope never commits a revision.
+    cue = dict(src="dialogue", at=36000, offset=200,
+               points=[dict(sample=0, gain=0), dict(sample=48000, gain=500000)])
+    call("audio.effects","mix","dialogue",json.dumps([dict(cue,at=192000)]),fail=True)
+    call("audio.effects","mix","dialogue",json.dumps([dict(cue,points=cue["points"][::-1])]),fail=True)
+    call("audio.effects","mix","dialogue",json.dumps([cue]))
+    assert Path("jobs/effects-mix.json").exists()
+    call("reel.finish","48","other","art",fail=True)
+    alternate = call("reel.finish","48","other","mix")
+    assert movie["sections"] == alternate["sections"]
+    assert movie["audio"] != alternate["audio"]
     call("clip.remove","panel_one")
     assert not call("reel.part","48","0")["cached"]
     assert call("reel.part","48","1")["cached"]

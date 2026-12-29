@@ -1,0 +1,71 @@
+namespace desk
+
+priv fn media_matches(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let query = s.query.lower()
+    for i in 0..s.p.assets.len() {
+        let a = s.p.assets[i]
+        if s.filter != "All" && s.filter.lower() != a.kind { continue }
+        if query != "" && !a.id.lower().contains(query) && !a.text.lower().contains(query) { continue }
+        out.push(i)
+    }
+    move out
+}
+
+priv fn scroll_tiles(mut s: State, amount: i64) {
+    let count = media_matches(s).len().to_i64()
+    let cols = (s.w-306)/189
+    let rows = (count+cols-1)/cols
+    let limit = rows-(s.h-252)/172
+    let next = s.scroll-amount
+    s.scroll = if next < 0 || limit < 0 { 0 } else if next > limit { limit } else { next }
+}
+
+priv fn library(c: u64, mut s: State) needs { Native } {
+    label(c,267,96,300,"Library",FG,24,true)
+    let results = media_matches(s)
+    label(c,268,135,s.w-318,"${results.len()} items    ·    Select a still to reference it or open other media on the timeline.",QUIET)
+    let left:i64 = 267
+    for name in ["All","Image","Video","Audio","Title"] {
+        button(c,mut s,"Filter $name",left,171,74,name,if name == s.filter { HOVER } else { FACE })
+        left += 77
+    }
+    button(c,mut s,"Find",s.w-291,171,235,if s.query == "" { "Search media…" } else { s.query.clone() })
+    if results.is_empty() {
+        label(c,267,238,s.w-320,if s.p.assets.is_empty() { "Drop media here or choose Import." } else { "No matches. Clear the search or choose another filter." },SOFT)
+        return
+    }
+    let cols = (s.w-306)/189
+    let width = (s.w-306)/cols-12
+    let first = s.scroll*cols
+    for i in 0..results.len() {
+        if i.to_i64() < first { continue }
+        let k = i.to_i64()-first
+        let x = 267+(k%cols)*(width+12)
+        let y = 224+(k/cols)*172
+        if y+164 > s.h-18 { break }
+        let a = s.p.assets[results[i]].clone()
+        let name = "asset ${a.id}"
+        target(mut s,name,x,y,width,160)
+        if s.focus == name { box(c,x-2,y-2,width+4,164,ACCENT,12) }
+        box(c,x,y,width,160,if s.hover == name { HOVER } else { PANEL },10)
+        box(c,x+6,y+6,width-12,99,BG,6)
+        if !a.path.ends_with(".png") || !picture(c,mut s.thumbs,a.path,x+6,y+6,width-12,99) {
+            if a.kind == "title" { label(c,x+20,y+43,width-40,a.text,FG,15,true) }
+            else {
+                let glyph = if a.kind == "audio" { "♫" } else if a.kind == "video" { "▷" } else { "◇" }
+                label(c,x+width/2-13,y+34,36,glyph,if a.kind == "audio" { GREEN } else { BLUE },26)
+            }
+        }
+        label(c,x+14,y+113,width-26,a.id,FG,13,true)
+        label(c,x+14,y+136,width-26,if a.frames == 0 { a.kind.clone() } else { "${a.kind}    ${a.frames} fr" },QUIET,11)
+    }
+}
+
+test "library filters include title text and ignore case" {
+    let s = State {bin:"",p:Project {id:"p",assets:[Asset {id:"intro",kind:"title",text:"First Look",hash:"",path:"",frames:0,audio:false}]}}
+    s.query = "LOOK"
+    assert(media_matches(s) == [0])
+    s.filter = "Video"
+    assert(media_matches(s).is_empty())
+}

@@ -15,6 +15,8 @@ priv fn provider_mode() -> str needs { std.sys.Env } {
 
 priv fn key_file(root: str, provider: str) -> str needs { std.sys.Fs } {
     if !root.starts_with("/") { return "" }
+    let dir = std.sys.Fs.lstat(root) ?? { return "" }
+    if !(dir.kind is .Dir) || (dir.mode & 63) != 0 { return "" }
     let path = "$root/$provider.key"
     let st = std.sys.Fs.lstat(path) ?? { return "" }
     if st.len == 0 || st.len > 1024 || (st.mode & 63) != 0 { return "" }
@@ -51,6 +53,8 @@ priv fn credential(mode: str, provider: str) -> str needs { std.sys.Fs, std.sys.
         _ => { return "" }
     }
     let key = raw.trim()
+    // A mistaken fixture directory must never send a live key to a local test server.
+    if mode == "loopback" && !key.starts_with("synthetic-") { return "" }
     if key.is_empty() || key.len() > 1024 { return "" }
     for b in std.bytes.of_str(key) { if b < 33 || b > 126 { return "" } }
     if provider == "google" { "x-goog-api-key: $key\n" } else { "Authorization: Bearer $key\n" }

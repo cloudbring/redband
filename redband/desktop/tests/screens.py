@@ -4,12 +4,18 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 root = Path(sys.argv[1]).resolve()
 root.mkdir(exist_ok=True)
 assert not list(root.iterdir()), 'Supply an empty directory'
 os.chdir(root)
+# Grants belong outside the project, including in a disposable test.
+test_home = tempfile.TemporaryDirectory(prefix='redband-desktop-')
+if sys.platform == 'linux' and 'XAUTHORITY' not in os.environ:
+    os.environ['XAUTHORITY'] = str(Path.home() / '.Xauthority')
+os.environ['HOME'] = test_home.name
 os.environ['REDBAND_PRETEND'] = '1'
 os.environ.pop('REDBAND_SNAPSHOT', None)
 gui = os.environ['REDBAND_DESKTOP']
@@ -52,6 +58,8 @@ def fixture():
     assert q['transport'] == 'pretend'
     rb('node.confirm', q['id'], str(q['max_cents']))
     assert rb('project.get')['nodes'][1]['selected']
+    rb('grant', 'read,edit,session=desktop')
+    assert len(rb('grant.list')['grants']) == 1
 
 
 def stress():
@@ -67,20 +75,21 @@ def stress():
         rb('batch', json.dumps(commands[start:start+300]))
     data = rb('project.get')
     assert len(data['nodes']) == 500 and sum(len(n['inputs']) for n in data['nodes']) == 1000
-    view('Canvas', 'asset0', 35)
+    view('Canvas', 'asset262', 35)
     capture('Graph500')
 
 
 if __name__ == '__main__':
     fixture()
-    for screen, selected in [('Home', ''), ('Library', ''), ('Canvas', 'frame'), ('Video', 'intro'), ('Settings', '')]:
+    for screen, selected in [('Home', ''), ('Library', ''), ('Canvas', 'frame'), ('Video', 'intro'),
+                             ('Settings', ''), ('Usage', ''), ('Agents', '')]:
         view(screen, selected)
         if screen == 'Video':
             path = rb('render', '13', 'all')['path']
             assert Path(path).is_file()
         capture(screen)
     os.environ['REDBAND_COMPACT'] = '1'
-    for screen in ['Canvas','Video']:
+    for screen in ['Library', 'Canvas', 'Video', 'Usage', 'Agents']:
         view(screen, 'frame' if screen == 'Canvas' else 'intro')
         capture(screen + '-compact')
     os.environ.pop('REDBAND_COMPACT')

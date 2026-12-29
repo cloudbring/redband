@@ -13,15 +13,17 @@ blood test core
 blood build rb.main -o "$out/engine"
 sh desktop/build.sh "$out/desktop"
 sh player/build.sh "$out/rb-player"
+if [ "$(uname -s)" = Darwin ]; then python3 bundle-mac.py "$out"; fi
 if [ -n "${REDBAND_SHOT:-}" ]; then
     cp "$REDBAND_SHOT" "$out/bloodshot"
 else
     sh ../phase0/package-shot.sh "$out/bloodshot"
 fi
+if [ "$(uname -s)" = Linux ]; then sh bundle-linux.sh "$out"; fi
 cat > "$out/rb" <<'LAUNCH'
 #!/bin/sh
 set -eu
-dir=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+dir=$(CDPATH='' cd "${0%/*}" && pwd)
 export REDBAND_BIN="$dir/engine" REDBAND_SHOT="$dir/bloodshot" REDBAND_PLAYER="$dir/rb-player"
 case "${1:-}" in
     desktop) shift; exec "$dir/desktop" "$@" ;;

@@ -17,6 +17,7 @@ priv extern service Native {
     fn copy(r: u64, t: u64, src: u64, dst: u64) -> i32 = "SDL_RenderCopy"
     fn present(r: u64) = "SDL_RenderPresent"
     fn poll(@ptr mut event: [u64], ms: i32) -> i32 = "SDL_WaitEventTimeout"
+    fn modifiers() -> u32 = "SDL_GetModState"
     fn paste() -> u64 = "SDL_GetClipboardText"
     fn typing() = "SDL_StartTextInput"
     fn end_typing() = "SDL_StopTextInput"

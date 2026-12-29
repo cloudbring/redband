@@ -15,6 +15,6 @@ display=$!
 trap 'kill "$pulse" "$display" 2>/dev/null || true; wait || true; rm -rf "$d"' EXIT
 sleep 2
 if ! kill -0 "$pulse" || ! kill -0 "$display"; then cat "$d/pulse.log" >&2; exit 1; fi
-export DISPLAY=":$(cat "$d/display")"
+export REDBAND_XVFB=disposable DISPLAY=":$(cat "$d/display")"
 export SDL_AUDIODRIVER=pulseaudio SDL_RENDER_DRIVER=software SDL_VIDEODRIVER=x11
 "$@"

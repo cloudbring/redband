@@ -65,7 +65,9 @@ priv fn change(mut p: Project,a: Vec<str>,batch: bool) -> str
     if a.is_empty() { return "Expected a command." }
     let op = a[0]
     if op.starts_with("clip.") { return edit(mut p,a) }
+    if op == "story.revise" && a.len() == 3 { return revise_panel(mut p,a[1],a[2]) }
     if op == "story.compose" && a.len() == 2 { return compose(mut p,a[1]) }
+    if op == "audio.effects" { return effects(mut p,a)? }
     if op == "audio.dialogue" { return dialogue(mut p,a)? }
     if op == "asset.title" && a.len() == 3 { return title(mut p,a[1],a[2]) }
     if (op == "asset.ingest" || op == "asset.relink") && a.len() == 3 { return ingest(mut p,a[1],a[2],op == "asset.relink")? }
@@ -139,6 +141,8 @@ pub fn dispatch(args: Vec<str>) -> str
     }
     if op == "events.watch" { return summary(p) }
     if op.starts_with("session.") { return session(p,a)? }
+    if op == "story.inspect" && a.len() == 2 { return inspect_panels(p,a[1]) }
+    if op == "reel.plan" && a.len() == 2 { return reel(p,[op.clone(),a[1].clone(),"0"])? }
     if op == "reel.part" || op == "reel.finish" { return reel(p,a)? }
     if op == "render" || op == "export" || op == "export.plan" || op == "resource.get" || op.starts_with("cache.") { return render(p,a)? }
     let lock = std.sys.Fs.lock_path("project.json")?
@@ -181,7 +185,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
 
 priv fn is_transport(op: str) -> bool {
     match op {
-        "serve" | "grant" | "revoke" | "mcp" | "call" => true
+        "serve" | "grant.list" | "grant" | "revoke" | "mcp" | "call" => true
         _ => false
     }
 }

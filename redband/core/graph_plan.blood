@@ -21,6 +21,26 @@ priv struct Step {
     max_cents: u64 = 0
 }
 
+// Keep disclosure separate from the generation fingerprint. In particular,
+// resolving a planned take to real bytes must not invalidate the next warm run.
+@derive(std.Json)
+priv struct Upload {
+    asset: str
+    mime: str
+    blake3: str = ""
+    bytes: u64 = 0
+    deferred: bool = false
+}
+
+@derive(std.Json)
+priv struct Submission {
+    node: str
+    destination: str
+    body_template: str
+    files: Vec<Upload>
+    basis: str
+}
+
 @derive(std.Json)
 priv struct Plan {
     id: str = ""
@@ -33,6 +53,8 @@ priv struct Plan {
     transport: str
     billing: str = "Simulation only. No provider charges."
     steps: Vec<Step> = []
+    @std.Json(omit_empty)
+    outbound: Vec<Submission> = []
     max_cents: u64 = 0
     error: str = ""
 }
@@ -105,16 +127,21 @@ priv fn plan(p: Project, target: str, fresh: bool, intent: str, expires: i64) ->
         }
         // Preflight every known attachment before approving any earlier step.
         // Deferred takes are checked again when constructing the HTTP body.
+        let files: Vec<Upload> = []
         let bytes:u64 = 0
         for r in refs {
             let index = asset_index(p,r.asset)
-            if index == p.assets.len() { continue }
+            if index == p.assets.len() {
+                files.push(Upload {asset:r.asset.clone(),mime:"image/png",deferred:true})
+                continue
+            }
             let path = p.assets[index].path
             let size = std.sys.Fs.stat(path)?.len
             if attachment_type(path) == "" || size == 0 || size > 16000000-bytes {
                 q.error = "Use PNG, JPEG or WebP references totaling at most 16 MB for ${n.id}."
                 return move q
             }
+            files.push(Upload {asset:r.asset.clone(),mime:attachment_type(path),blake3:p.assets[index].hash.clone(),bytes:size})
             bytes += size
         }
         if n.text != "" { texts.push(n.text.clone()) }
@@ -139,6 +166,15 @@ priv fn plan(p: Project, target: str, fresh: bool, intent: str, expires: i64) ->
             step.missing_key = !broker_ready(q.transport,provider)
             step.max_cents = estimated_hold(provider,step.inputs.len(),step.prompt.len())
             q.max_cents += step.max_cents
+            let root = service_root(q.transport,provider)
+            let destination = if root == "" { "offline" } else { "$root${submission_route(step)}" }
+            let basis = match provider {
+                "openai" => "1 low 1024-square PNG plus prompt and ${step.inputs.len()} images"
+                "google" => "1 medium-thinking 1K PNG plus prompt and ${step.inputs.len()} images"
+                _ => "5 seconds of 720p silent video at 8.4 cents per second"
+            }
+            q.outbound.push(Submission {node:n.id.clone(),destination:move destination,
+                body_template:request_body(p,step,true)?,files:move files,basis:move basis})
         }
         q.steps.push(move step)
     }

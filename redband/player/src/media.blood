@@ -63,7 +63,9 @@ priv fn decoder(path: str, m: Media, start: u64, video: bool) -> std.sys.IoChild
     needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("ffmpeg")
     // Round down. A timestamp just after a video boundary can skip that frame.
-    let us = start * m.den * 1000000 / m.rate
+    // FFmpeg rounds the audio timestamp to the nearest sample. A seek
+    // must begin at the same integer boundary as the uninterrupted stream.
+    let us = if video { start * m.den * 1000000 / m.rate } else { samples(m, start) * 1000000 / 48000 }
     cmd.args = ["-nostdin", "-v", "error", "-xerror", "-filter_threads", "1",
         "-ss", "${us}us", "-protocol_whitelist", "file", "-f", "mov", "-threads", "2",
         "-i", "file:$path", "-threads", "1"]

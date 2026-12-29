@@ -55,7 +55,57 @@ priv fn label(c: u64, x: i64, y: i64, width: i64, text: str, rgb: u64 = SOFT, si
     }
 }
 
-priv fn picture(c: u64, path: str, x: i64, y: i64, w: i64, h: i64) -> bool needs { Native } {
+// Store only fitted copies. Immutable asset and frame paths are content
+// addressed. A 4K source is decoded once for each visible thumbnail size.
+priv struct Thumbnail {
+    path: str
+    image: u64
+    w: i64
+    h: i64
+}
+
+priv fn blit(c: u64, img: u64, x: i64, y: i64) needs { Native } {
+    Native.save(c)
+    Native.source(c,img,x.to_f64(),y.to_f64())
+    Native.paint(c)
+    Native.restore(c)
+}
+
+priv fn picture(c: u64, mut thumbs: Vec<Thumbnail>, path: str, x: i64, y: i64, w: i64, h: i64) -> bool needs { Native } {
+    if path == "" || w <= 0 || h <= 0 { return false }
+    if w*h > 2000000 { return decode_picture(c,path,x,y,w,h) }
+    let pixels = w*h
+    for entry in thumbs {
+        if entry.w == w && entry.h == h && entry.path == path {
+            blit(c,entry.image,x,y)
+            return true
+        }
+        pixels += entry.w*entry.h
+    }
+    if thumbs.len() >= 64 || pixels > 5000000 {
+        let keep: Vec<Thumbnail> = []
+        let count = thumbs.len()
+        for old in thumbs {
+            if count >= 64 || pixels > 5000000 {
+                Native.free_surface(old.image)
+                pixels -= old.w*old.h
+                count -= 1
+            } else { keep.push(old.clone()) }
+        }
+        thumbs = move keep
+    }
+    let output = Native.surface(0,w.to_i32(),h.to_i32())
+    let painter = Native.create(output)
+    let ok = decode_picture(painter,path,0,0,w,h)
+    Native.release(painter)
+    if !ok { Native.free_surface(output)
+        return false }
+    thumbs.push(Thumbnail {path:path.clone(),image:output,w:w,h:h})
+    blit(c,output,x,y)
+    true
+}
+
+priv fn decode_picture(c: u64, path: str, x: i64, y: i64, w: i64, h: i64) -> bool needs { Native } {
     if path == "" || w <= 0 || h <= 0 { return false }
     provide { std.mem.Arena } {
         let file = std.ffi.CStr.from_str(path) ?? { return false }
@@ -95,4 +145,8 @@ priv fn wire(c: u64, x: i64, y: i64, end_x: i64, end_y: i64, color: u64) needs {
     Native.curve(c,(x+d).to_f64(),y.to_f64(),(end_x-d).to_f64(),end_y.to_f64(),end_x.to_f64(),end_y.to_f64())
     Native.weight(c,2.0)
     Native.stroke(c)
+}
+
+priv fn release_thumbs(thumbs: Vec<Thumbnail>) needs { Native } {
+    for entry in thumbs { Native.free_surface(entry.image) }
 }

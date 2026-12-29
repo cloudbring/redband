@@ -9,6 +9,8 @@ priv struct Run {
     settled: u64 = 0
     estimated_steps: u64 = 0
     task: str = ""
+    received_blake3: str = ""
+    received_cents: u64 = 0
     events: Vec<str> = []
 }
 
@@ -69,36 +71,49 @@ priv fn advance(mut p: Project, mut job: Run, confirmed: bool) -> str
     while job.done < job.quote.steps.len() {
         let step = job.quote.steps[job.done].clone()
         if !step.cached {
-            let polling = job.state == "pending"
-            if job.quote.transport == "personal" && !confirmed && !polling {
-                return "A new submission requires a fresh quote. Check the previous run first."
-            }
             if !valid(step.take) || job.reserved < step.max_cents { return "Invalid reservation." }
-            if !polling && job.settled + job.reserved > job.quote.max_cents {
-                job.reserved = 0
-                checkpoint(mut job,"over-estimate")?
-                return if dirty { "" } else { std.json.encode(job) }
-            }
-            if !polling && (job.quote.revision != p.revision || !step_ready(p,step)?) {
-                job.reserved = 0
-                checkpoint(mut job,"stale")?
-                return if dirty { "" } else { "The inputs changed. Get a new quote." }
-            }
-            if job.quote.transport != provider_mode() || !broker_ready(job.quote.transport,step.provider) {
-                return "Check the provider settings before resuming."
-            }
-            // Never submit twice. An interrupted POST remains in check-run.
-            if !polling { checkpoint(mut job,"check-run")? }
-            let billed: u64 = 0
-            let state = dispatch_provider(p,step,mut job.task,polling,mut billed) ?? "check-run"
-            if state == "pending" && !polling && job.quote.transport == "personal" {
-                let ep = endpoint() ?? { return "Cannot save a private job receipt. Check the provider before continuing." }
-                std.sys.Fs.write_durable("${ep.dir}/pending-${job.quote.id}",digest(job.task),.Stable)?
-            }
-            if state != "ready" {
-                if state == "failed" { job.reserved = 0 }
-                checkpoint(mut job,state)?
-                return if dirty { "" } else { std.json.encode(job) }
+            if job.state == "received" {
+                // A crash or a missing local codec can interrupt import after
+                // a successful request. Recovery never needs a credential.
+                if file_hash(stage(step))? != job.received_blake3 { return "The received file changed. Check the provider result." }
+            } else {
+                let polling = job.state == "pending"
+                if !confirmed && !polling {
+                    // A restart can recover previous steps, never submit a new one.
+                    job.reserved = 0
+                    checkpoint(mut job,"interrupted")?
+                    return if dirty { "" } else { std.json.encode(job) }
+                }
+                if !polling && job.settled + job.reserved > job.quote.max_cents {
+                    job.reserved = 0
+                    checkpoint(mut job,"over-estimate")?
+                    return if dirty { "" } else { std.json.encode(job) }
+                }
+                if !polling && (job.quote.revision != p.revision || !step_ready(p,step)?) {
+                    job.reserved = 0
+                    checkpoint(mut job,"stale")?
+                    return if dirty { "" } else { "The inputs changed. Get a new quote." }
+                }
+                if job.quote.transport != provider_mode() || !broker_ready(job.quote.transport,step.provider) {
+                    return "Check the provider settings before resuming."
+                }
+                // Never submit twice. An interrupted POST remains in check-run.
+                if !polling { checkpoint(mut job,"check-run")? }
+                let billed: u64 = 0
+                let state = dispatch_provider(p,step,mut job.task,polling,mut billed) ?? "check-run"
+                if state == "pending" && !polling && job.quote.transport == "personal" {
+                    let ep = endpoint() ?? { return "Cannot save a private job receipt. Check the provider before continuing." }
+                    std.sys.Fs.write_durable("${ep.dir}/pending-${job.quote.id}",digest(job.task),.Stable)?
+                }
+                if state != "ready" {
+                    if state == "failed" { job.reserved = 0 }
+                    if state == "check-run" { job.reserved = step.max_cents }
+                    checkpoint(mut job,state)?
+                    return if dirty { "" } else { std.json.encode(job) }
+                }
+                job.received_blake3 = file_hash(stage(step))?
+                job.received_cents = billed
+                checkpoint(mut job,"received")?
             }
             let msg = ingest(mut p,step.take,stage(step),false)?
             if msg != "" { return msg }
@@ -108,6 +123,9 @@ priv fn advance(mut p: Project, mut job: Run, confirmed: bool) -> str
             }
             std.sys.Fs.write_atomic("jobs/${step.take}.take",step.fingerprint)?
             std.sys.Fs.write_atomic("jobs/${step.take}.step",std.json.encode(step))?
+            let billed = job.received_cents
+            job.received_cents = 0
+            job.received_blake3 = ""
             if billed == 0 {
                 billed = step.max_cents
                 job.estimated_steps += 1
@@ -146,7 +164,7 @@ pub fn graph(mut p: Project, a: Vec<str>) -> str
         checkpoint(mut job,"quoted")?
         return std.json.encode(q)
     }
-    if op != "node.status" && op != "node.confirm" && op != "node.deny" && op != "node.cancel" && op != "node.poll" {
+    if op != "node.status" && op != "node.confirm" && op != "node.deny" && op != "node.cancel" && op != "node.poll" && op != "node.reconcile" {
         return graph_edit(mut p,a)
     }
     let data = std.sys.Fs.read_text("jobs/${a[1]}.json") ?? { return "Unknown job." }
@@ -163,12 +181,14 @@ pub fn graph(mut p: Project, a: Vec<str>) -> str
             return "Provider charges may exceed the estimate. Review the quote before authorizing."
         }
         if (!personal && a.len() != 3) || number(a[2]) != q.max_cents { return "Confirm the exact quoted hold in cents." }
-        if std.sys.Clock.wall().ns >= q.expires_ns { return "This quote expired. Ask for a new quote." }
+        if expired(q.expires_ns,std.sys.Clock.wall().ns) { return "This quote expired. Ask for a new quote." }
         let current = plan(p,q.target,q.fresh,q.intent,q.expires_ns)?
         if current.id != a[1] { return "The plan changed. Ask for a new quote." }
         for step in current.steps {
             if step.missing_key { return "Set up the selected provider credential before generating." }
         }
+        // Re-check after loading references and any credential store prompts.
+        if expired(q.expires_ns,std.sys.Clock.wall().ns) { return "This quote expired. Ask for a new quote." }
         if personal {
             let ep = endpoint()?
             let path = "${ep.dir}/quote-${a[1]}"
@@ -194,14 +214,44 @@ pub fn graph(mut p: Project, a: Vec<str>) -> str
         checkpoint(mut job,"cancelled")?
         return std.json.encode(job)
     }
-    if op == "node.poll" {
+    if op == "node.reconcile" {
+        if (job.state != "cancelled" && job.state != "check-run" && job.state != "received") || job.reserved == 0 || job.done >= q.steps.len() {
+            return "Reconcile an uncertain or detached submission with an outstanding hold."
+        }
+        if a.len() == 4 && a[2] == "settle" {
+            // The owner checked the provider's records. This is local accounting
+            // for a result without a usable task ID, never a new submission.
+            let amount = number(a[3])
+            if amount == std.u64.MAX || amount > std.u64.MAX-job.settled { return "Enter the actual charge in cents." }
+            job.settled += amount
+            job.reserved = 0
+            job.events.push("${job.done}:owner-settlement:$amount")
+            checkpoint(mut job,"reconciled")?
+            return attach(mut p,job)?
+        }
+        if job.state == "received" { return "Use node.poll to finish importing the received file." }
+        if a.len() != 3 || a[2] != "poll" || !valid(job.task) || q.steps[job.done].provider != "kling" {
+            return "Use poll for a known video task, or settle ACTUAL_CENTS after checking the provider."
+        }
+        job.state = "pending"
+    }
+    if op == "node.poll" || op == "node.reconcile" {
         if q.transport == "personal" && job.state == "pending" {
             let ep = endpoint()?
             let receipt = std.sys.Fs.read_text("${ep.dir}/pending-${a[1]}") ?? ""
             if receipt != digest(job.task) { return "This job has no local submission receipt." }
         }
-        if job.state == "pending" || job.state == "accepted" { return advance(mut p,mut job,false)? }
+        if job.state == "pending" || job.state == "received" || job.state == "accepted" { return advance(mut p,mut job,false)? }
         return attach(mut p,job)?
     }
     "Check the job state before continuing."
+}
+
+
+priv fn expired(expires_ns: i64, now_ns: i64) -> bool { now_ns >= expires_ns }
+
+test "quote expiry is exclusive at the exact deadline" {
+    assert(!expired(50,49))
+    assert(expired(50,50))
+    assert(expired(50,51))
 }

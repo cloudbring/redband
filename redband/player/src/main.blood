@@ -13,10 +13,10 @@ priv struct Device {
 
 @derive(Copy)
 priv enum End {
-    Done { at: u64 }, Quit, Error, Seek { frame: u64, at: u64 }
+    Done { at: u64 }, Quit, Error, Seek { frame: u64, at: u64, hold: bool }
 }
 
-priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u64, trace: bool, mut stats: Stats)
+priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u64, trace: bool, hold: bool, mut stats: Stats)
     -> End needs { Sdl, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let video = decoder(path, m, start, true)?
     defer video.abort()
@@ -32,31 +32,42 @@ priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u
     let previous: u64 = 0
     let sent: u64 = 0
     let empty = false
-    let paused = false
-    let limit = samples(m, count)
+    let paused = hold
+    // Count samples from the original timeline. The first frame following
+    // a seek can hold a different number of samples from frame zero.
+    let base = samples(m, start)
+    let limit = samples(m, start + count) - base
+    let preroll = std.num.min(count, 3)
     loop {
         let left = Sdl.left(d.id).to_u64() / 4
         let played = sent - left
         let buffered = (v.data.len() - v.at) / PIXELS
         let newest = previous + buffered.saturating_sub(1)
-        let frame = std.num.min(newest, at_sample(m, played))
+        let frame = std.num.min(newest, at_sample(m, base + played) - start)
         while Sdl.poll(mut event) != 0 {
             let kind = event[0] % 4294967296
             if kind == 256 { return .Quit }
             if kind == 768 {
                 let scan = event[2] % 4294967296
-                let step = m.rate / m.den
                 if scan == 41 { return .Quit }
-                if scan == 80 { return .Seek { frame: (start + frame).saturating_sub(step), at: std.sys.Clock.now() } }
-                if scan == 79 { return .Seek { frame: std.num.min(m.frames - 1, start + frame + step), at: std.sys.Clock.now() } }
+                // Comma and period move a single frame and hold it. Arrows
+                // perform a larger jump and resume playback.
+                let single = scan == 54 || scan == 55
+                let step = if single { 1 } else { m.rate / m.den }
+                if scan == 80 || scan == 54 {
+                    return .Seek { frame: (start + frame).saturating_sub(step), at: std.sys.Clock.now(), hold: single }
+                }
+                if scan == 79 || scan == 55 {
+                    return .Seek { frame: std.num.min(m.frames - 1, start + frame + step), at: std.sys.Clock.now(), hold: single }
+                }
                 if scan == 44 && !first {
                     paused = !paused
-                    Sdl.pause(d.id, if paused { 1 } else { 0 })
+                    Sdl.pause(d.id, if paused || sent == 0 { 1 } else { 0 })
                     last = std.sys.Clock.now()
                 }
             }
         }
-        if paused {
+        if paused && sent > 0 {
             Sdl.delay(10)
             continue
         }
@@ -78,8 +89,8 @@ priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u
         }
         if first || frame != previous {
             if first {
-                if !fill(mut video, mut v, PIXELS, DEPTH * PIXELS)? { return .Error }
-                if v.data.len() < PIXELS { continue }
+                if !fill(mut video, mut v, preroll * PIXELS, DEPTH * PIXELS)? { return .Error }
+                if v.data.len() < preroll * PIXELS { continue }
             }
             let pixels = v.data.view_of()[v.at..v.at + PIXELS]
             if Sdl.update(d.texture, 0, pixels, 1280) != 0 ||
@@ -91,7 +102,7 @@ priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u
                 std.sys.Stdio.write_out("start_frame=$start present_us=${(last - began) / 1000}\n")?
             }
             let position = sent - Sdl.left(d.id).to_u64() / 4
-            stats.lag = std.num.max(stats.lag, position.saturating_sub(samples(m, frame)) * 1000000 / 48000)
+            stats.lag = std.num.max(stats.lag, position.saturating_sub(samples(m, start + frame) - base) * 1000000 / 48000)
             previous = frame
             stats.shown += 1
             first = false
@@ -102,23 +113,26 @@ priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u
         if !fill(mut video, mut v, ahead * PIXELS, DEPTH * PIXELS)? { return .Error }
         let ready = std.num.min(ahead, (v.data.len() - v.at) / PIXELS)
         stats.peak = std.num.max(stats.peak, ready)
-        let target = samples(m, previous + ready)
+        let target = samples(m, start + previous + ready) - base
         let want = (target - sent) * 4
         if want > 0 {
             if !fill(mut audio, mut a, want, 4 * samples(m, DEPTH + 1))? { return .Error }
             if a.data.len() - a.at >= want {
                 if Sdl.queue(d.id, a.data.view_of()[a.at..a.at + want], want.to_u32()) != 0 { return .Error }
                 if sent == 0 && trace {
-                    let pcm = a.data.view_of()[0..samples(m, 1) * 4]
+                    let pcm = a.data.view_of()[0..(samples(m, start + 1) - base) * 4]
                     std.sys.Stdio.write_out("audio_crc32=${std.hash.crc32(pcm)}\n")?
                 }
                 a.at += want
-                if sent == 0 { Sdl.pause(d.id, 0) }
+                if sent == 0 && !paused { Sdl.pause(d.id, 0) }
                 sent = target
                 stats.pcm = std.num.max(stats.pcm, Sdl.left(d.id).to_u64())
             }
         }
-        Sdl.delay(1)
+        // Leave a short polling interval around the next frame boundary.
+        // An already full queue needs neither a pipe read nor 1,000 wakeups/s.
+        let until = (samples(m, start + previous + 1) - base).saturating_sub(played)
+        Sdl.delay(if ready == ahead && sent == target && until > 768 { 5 } else { 1 })
     }
 }
 
@@ -156,7 +170,10 @@ priv fn play(args: [str]) -> u8 needs { Sdl, std.sys.Fs, std.sys.Process, std.sy
     let t = Sdl.texture(r, 376840196, 1, 320, 180)
     if t == 0 { return sdl_error("the video texture") }
     defer Sdl.destroy_texture(t)
-    let spec = Audio { rate: 48000, format: 32784, channels: 2, silence: 0, samples: 512,
+    // Keep the granularity of the SDL consumption clock under a frame at
+    // high rates, while allowing the audio thread more time on 24 fps cuts.
+    let period: u16 = if samples(m, 1) >= 1920 { 1024 } else if samples(m, 1) >= 800 { 512 } else { 256 }
+    let spec = Audio { rate: 48000, format: 32784, channels: 2, silence: 0, samples: period,
         padding: 0, size: 0, callback: 0, data: 0 }
     let id = Sdl.open(0, 0, spec, 0, 0)
     if id == 0 { return sdl_error("the audio device") }
@@ -171,13 +188,15 @@ priv fn play(args: [str]) -> u8 needs { Sdl, std.sys.Fs, std.sys.Process, std.sy
     let d = Device { id, renderer: r, texture: t }
     let stats = Stats {}
     let start = opts.start
+    let hold = opts.paused
     let jump: u64 = 0
     let began = std.sys.Clock.now()
     loop {
         let count = std.num.min(opts.length, m.frames - start)
-        match segment(d, path, m, start, count, began, opts.trace, mut stats)? {
+        match segment(d, path, m, start, count, began, opts.trace, hold, mut stats)? {
             .Done { at } => {
                 if jump == opts.jumps.len() { break }
+                hold = false
                 start = opts.jumps[jump]
                 jump += 1
                 began = at
@@ -187,7 +206,8 @@ priv fn play(args: [str]) -> u8 needs { Sdl, std.sys.Fs, std.sys.Process, std.sy
                 std.sys.Stdio.eprintln("Playback stopped. Check the file for missing frames or audio and try again.")
                 return 4
             },
-            .Seek { frame, at } => {
+            .Seek { frame, at, hold: pause } => {
+                hold = pause
                 start = frame
                 began = at
             }

@@ -4,6 +4,13 @@ namespace desk
 // retaining the revision and playhead at submission for stale-frame checks.
 priv fn schedule(mut s: State, args: Vec<str>) {
     if !s.pending.is_empty() {
+        if s.pending[0] == "render" && args[0] != "render" && s.queued.is_empty() {
+            s.queued = args.clone()
+            s.queued_at = s.view.frame
+            s.queued_rev = s.p.revision
+            s.status = "Queued after frame preview."
+            return
+        }
         s.status = "Wait for the current render or player to finish."
         return
     }
@@ -12,19 +19,22 @@ priv fn schedule(mut s: State, args: Vec<str>) {
     s.requested = s.view.frame
     s.status = match args[0] {
         "export" => "Exporting revision ${s.revision}…"
-        "play" => "Playing the exported video…"
-        _ => "Rendering frame ${s.requested}…"
+        "play" => "Playing the video…"
+        "review" => "Preparing a five-second playback preview…"
+        _ => s.status.clone()
     }
 }
 
 priv fn launch(s: State, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let play = s.pending[0] == "play"
     let args: Vec<str> = []
-    if play { args.push(s.movie.clone()) }
+    if play { args.push(s.pending[2].clone()) }
     else {
         args.push("--revision")
         args.push("${s.revision}")
-        for arg in s.pending { args.push(arg.clone()) }
+        if s.pending[0] == "review" {
+            args.append_cloned(["export",s.pending[1].clone(),s.pending[2].clone()])
+        } else { for arg in s.pending { args.push(arg.clone()) } }
     }
     let cmd = std.sys.Command {
         program:if play { s.pending[1].clone() } else { s.bin.clone() }
@@ -41,8 +51,11 @@ priv fn launch(s: State, path: str) -> std.sys.IoChild needs { std.sys.Process }
 
 priv fn finish(mut s: State, path: str, ok: bool) needs { std.sys.Fs } {
     let op = s.pending[0].clone()
+    let player = if op == "review" { s.pending[3].clone() } else { "" }
     s.pending.clear()
-    s.status = ""
+    if op == "render" {
+        if s.attempted != preview_key(s) || s.view.screen != "Video" { return }
+    } else { s.status = "" }
     if op == "play" {
         if !ok { s.status = "Cannot play this export. Check the player and audio device." }
         return
@@ -51,6 +64,11 @@ priv fn finish(mut s: State, path: str, ok: bool) needs { std.sys.Fs } {
     let result = std.json.decode<Result>(raw) ?? Result { error:"No render receipt. Check Bloodshot and media paths." }
     if result.error != "" { s.status = result.error.clone() }
     else if !ok || result.path == "" { s.status = "Render failed. Check the media and try again." }
+    else if op == "review" {
+        if s.revision == s.p.revision && s.requested == s.view.frame && s.view.screen == "Video" {
+            schedule(mut s,["play",player,result.path.clone()])
+        } else { s.status = "Preview saved. The playhead or edit changed." }
+    }
     else if op == "export" {
         s.movie = result.path.clone()
         s.status = "Saved ${s.movie}"

@@ -1,0 +1,92 @@
+namespace desk
+
+// Read display fields only. Resume and cancel go back through the engine
+// with the saved job ID and the current project's revision guard.
+@derive(std.Json)
+priv struct JobLabel {
+    id: str
+    project: str
+    target: str
+    transport: str
+    revision: u64
+    expires_ns: u64
+    max_cents: u64
+}
+
+@derive(std.Json)
+priv struct Job {
+    quote: JobLabel
+    state: str
+    settled: u64
+    reserved: u64
+    estimated_steps: u64
+}
+
+priv fn load_usage(mut s: State) needs { std.sys.Fs } {
+    s.jobs.clear()
+    s.jobs_ready = true
+    let files = std.sys.Fs.list("jobs") ?? { s.status = "Cannot open the jobs folder."
+        return }
+    for file in files {
+        if file.name.len() != 69 || !file.name.ends_with(".json") { continue }
+        let raw = std.sys.Fs.read_text("jobs/${file.name}") ?? { continue }
+        let job = std.json.decode<Job>(raw) ?? { continue }
+        if job.quote.project != s.p.id || "${job.quote.id}.json" != file.name { continue }
+        s.jobs.push(move job)
+    }
+    s.jobs.sort_by_key { j => j.quote.expires_ns }
+    if s.scroll >= s.jobs.len().to_i64() { s.scroll = 0 }
+}
+
+priv fn can_poll(job: Job) -> bool {
+    job.quote.transport == "pretend" && (job.state == "pending" || job.state == "accepted" || job.state == "received")
+}
+
+priv fn job_action(mut s: State, action: str, id: str) needs { std.sys.Process } {
+    for entry in s.jobs {
+        if entry.quote.id != id { continue }
+        if action == "JumpNode" {
+            let target = entry.quote.target.clone()
+            let found = false
+            for node in s.p.nodes { if node.id == target { found = true } }
+            if !found { s.status = "This node was removed from the project."
+                return }
+            go(mut s,"Canvas")
+            s.view.selected = move target
+            fit_nodes(mut s,true)
+            return
+        }
+        if !s.pretend || !can_poll(entry) { return }
+        let command_name = if action == "CancelJob" { "node.cancel" } else { "node.poll" }
+        let _ = apply(mut s,[command_name,id.clone()])
+        s.jobs_ready = false
+        return
+    }
+}
+
+priv fn usage(c: u64, mut s: State) needs { Native } {
+    label(c,267,100,330,"Usage",FG,24,true)
+    button(c,mut s,"Refresh",s.w-145,103,100,"Refresh")
+    label(c,267,145,s.w-312,"Newest requests first. Offline costs are simulated. Check personal charges with your provider.",SOFT)
+    if s.jobs.is_empty() {
+        label(c,267,196,s.w-317,"No generation requests in this project.",QUIET)
+        return
+    }
+    for row in 0..s.jobs.len() {
+        if row.to_i64() < s.scroll { continue }
+        let y = 186+(row.to_i64()-s.scroll)*92
+        if y+85 > s.h-25 { break }
+        let item = s.jobs[s.jobs.len()-1-row].clone()
+        let q = item.quote
+        box(c,267,y,s.w-312,84,PANEL,7)
+        button(c,mut s,"JumpNode ${q.id}",279,y+11,154,q.target,HOVER)
+        let kind = if q.transport == "pretend" { "Offline" } else { q.transport.clone() }
+        label(c,449,y+17,s.w-690,"${item.state}    ·    $kind    ·    r${q.revision}",if item.state == "complete" { GREEN } else { PEACH },13,true)
+        let bill = if item.estimated_steps > 0 { "estimated" } else { "recorded" }
+        label(c,289,y+53,s.w-545,"US cents     ${q.max_cents} quoted     ${item.reserved} held     ${item.settled} $bill",QUIET,12)
+        if s.pretend && can_poll(item) {
+            button(c,mut s,"PollJob ${q.id}",s.w-222,y+25,66,"Poll",FG)
+            if item.state != "received" { button(c,mut s,"CancelJob ${q.id}",s.w-147,y+25,86,"Cancel",HOVER) }
+        }
+    }
+}

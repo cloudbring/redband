@@ -7,14 +7,15 @@ Run all commands as the project owner in the project directory. The examples use
 1. Run `rb serve` in the foreground. It prints the socket path to stderr. Stop it with Ctrl-C. A lock prevents a second server from replacing a live socket. A new server removes the stale socket after acquiring the lock.
 2. In another terminal in the same directory, run `rb grant read`. The JSON response includes `id`, `project`, `socket` and a one-time display of `token`. Keep the ID for revocation. Pass the token privately to the client in `REDBAND_TOKEN`. Keep it out of command arguments, source files and shared logs.
 3. Run `rb call command.list`, `rb call project.get` or `rb call render 0 all manifest`. Replies are JSON. The client exits nonzero on error.
-4. Run `rb revoke GRANT_ID` from the owner CLI. The next request, including a replay or a tool call on an open MCP session, must authenticate again. Revocation leaves work already authorized in progress.
+4. Use `rb grant.list` in the owner CLI or open Settings → Agents to see active rights and the 20 latest actions. The response omits tokens.
+5. Run `rb revoke GRANT_ID` from the owner CLI. The next request, including a replay or a tool call on an open MCP session, must authenticate again. Revocation leaves work already authorized in progress.
 
 Issue a separate grant for each client. Every grant includes `read`. Add rights with a comma-separated list, for example `rb grant read,edit`.
 
 | Right | Authority |
 | --- | --- |
-| `read` | Discovery, project and revision data including node text, take comparisons, job status, event polling, frame renders, resource reads, export planning and cache status. Rendering can consume local compute and populate caches. |
-| `edit` | Timeline edits, story layouts, titles, local graph edits, undo, redo and batches of up to 256 allowed clip, title or node edits. No nested batches. |
+| `read` | Discovery, project and revision data including node text, take comparisons, job status, event polling, frame renders, resource reads, story inspection, section planning, export planning and cache status. Rendering can consume local compute and populate caches. |
+| `edit` | Timeline edits, story layouts, panel revisions, audio mixes, titles, local graph edits, undo, redo and batches of up to 256 allowed clip, title or node edits and panel revisions. No nested batches. |
 | `session=ID` | Read the specified session with `session.snapshot ID`. With an explicit `edit` grant the same session can also receive `session.set ID JSON`. For example, `rb grant read,session=desktop` allows the desktop snapshot. Each additional session needs an explicit right. |
 | `files` | Ingest and relink from owner-readable local paths. This can bring private files into the project. Reserve it for trusted clients. |
 | `export` | Render sections and create or replace named exports within the project. |

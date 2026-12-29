@@ -1,0 +1,130 @@
+namespace desk
+
+// The primary selection follows the shared session. Additional Shift-clicks
+// belong to this window and are reset when a remote selection arrives.
+priv fn toggle_node(mut s: State, id: str) {
+    if s.view.selected == id {
+        s.view.selected = s.picks.pop() ?? ""
+        return
+    }
+    for i in 0..s.picks.len() {
+        if s.picks[i] == id {
+            let _ = s.picks.remove(i) ?? { return }
+            return
+        }
+    }
+    if selected(s) < s.p.nodes.len() { s.picks.push(s.view.selected.clone()) }
+    s.view.selected = id.clone()
+}
+
+priv fn picked(s: State, id: str) -> bool {
+    id == s.view.selected || s.picks.contains(id)
+}
+
+priv fn select_nodes(mut s: State, group: bool) {
+    let i = selected(s)
+    let name = if group && i < s.p.nodes.len() { s.p.nodes[i].group.clone() } else { "" }
+    if group && name == "" { s.status = "Choose a grouped node first."
+        return }
+    s.picks.clear()
+    for n in s.p.nodes {
+        if !group || name == n.group { s.picks.push(n.id.clone()) }
+    }
+    s.view.selected = s.picks.pop() ?? ""
+}
+
+priv fn fit_nodes(mut s: State, only_selection: bool) {
+    let x0:i64 = 10000000
+    let y0:i64 = 10000000
+    let x1:i64 = -10000000
+    let y1:i64 = -10000000
+    for n in s.p.nodes {
+        if only_selection && !picked(s,n.id) { continue }
+        let x = n.x%10000000
+        let y = n.y%10000000
+        if x < x0 { x0 = x }
+        if y < y0 { y0 = y }
+        if x+228 > x1 { x1 = x+228 }
+        if y+150 > y1 { y1 = y+150 }
+    }
+    if x0 >= x1 || y0 >= y1 { return }
+    let cols = (s.w-312)*100/(x1-x0)
+    let rows = (s.h-220)*100/(y1-y0)
+    let z = if cols < rows { cols } else { rows }
+    if z > 150 { z = 150 }
+    if z < 5 { z = 5 }
+    s.view.zoom = z.to_u64()
+    s.pan_x = (s.w+232)/2 - (x0+x1)*z/200
+    s.pan_y = (s.h+24)/2 - (y0+y1)*z/200
+}
+
+priv fn batch_nodes(mut s: State, action: str, dx: i64, dy: i64, group: str) needs { std.sys.Process } {
+    let edits: Vec<Vec<str>> = []
+    let links: Vec<Vec<str>> = []
+    let copies: Map<str,str> = Map.new()
+    let ids: Vec<str> = []
+    if action == "Duplicate" {
+        for n in s.p.nodes {
+            if !picked(s,n.id) { continue }
+            let id = "copy${s.p.revision+1}_${ids.len()}"
+            copies.insert(n.id.clone(),id.clone())
+            ids.push(move id)
+        }
+    }
+    for n in s.p.nodes {
+        if !picked(s,n.id) { continue }
+        let x = n.x%10000000+dx
+        let y = n.y%10000000+dy
+        if action == "Duplicate" {
+            let id = copies.get(n.id) ?? { return }
+            edits.push(["node.create",id.clone(),n.kind.clone(),n.text.clone(),"$x","$y"])
+            for src in n.inputs {
+                let origin = copies.get(src) ?? src.clone()
+                links.push(["node.connect",origin.clone(),id.clone()])
+            }
+        } else if action == "Remove" {
+            // Disconnect only within the selected subgraph. The engine still
+            // rejects external dependencies and clip pins for the whole batch.
+            for source in n.inputs {
+                if picked(s,source) { edits.push(["node.disconnect",source.clone(),n.id.clone()]) }
+            }
+            links.push(["node.remove",n.id.clone()])
+        } else if action == "Group" { edits.push(["node.group",n.id.clone(),group.clone()]) }
+        else { edits.push(["node.move",n.id.clone(),"$x","$y"]) }
+    }
+    edits.append_cloned(links)
+    if edits.is_empty() { s.status = "Select a node first."
+        return }
+    let body = std.json.encode(edits)
+    if body.len() > 120000 { s.status = "Select fewer nodes for a single edit."
+        return }
+    if !apply(mut s,["batch",body]) { return }
+    if action == "Remove" {
+        s.view.selected = ""
+        s.picks.clear()
+        s.wire = ""
+        s.focus = ""
+    }
+    if action == "Duplicate" {
+        s.view.selected = ids.pop() ?? ""
+        s.picks = move ids
+        fit_nodes(mut s,true)
+    }
+}
+
+test "fit keeps all 500 nodes inside the workspace" {
+    let s = State { bin:"",p:Project {id:"p"} }
+    for i in 0..500 {
+        s.p.nodes.push(Node {id:"n$i",kind:"prompt",x:(i%25).to_i64()*265,y:(i/25).to_i64()*191})
+    }
+    fit_nodes(mut s,false)
+    for node in s.p.nodes {
+        assert(zx(s,node) > 232 && zx(s,node)+228*s.view.zoom.to_i64()/100 < s.w)
+        assert(zy(s,node) > 60 && zy(s,node)+150*s.view.zoom.to_i64()/100 < s.h-60)
+    }
+    toggle_node(mut s,"n4")
+    toggle_node(mut s,"n9")
+    assert(picked(s,"n4") && picked(s,"n9"))
+    toggle_node(mut s,"n4")
+    assert(!picked(s,"n4") && picked(s,"n9"))
+}

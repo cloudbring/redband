@@ -128,9 +128,37 @@ def fractional(player):
                                        "--jump", "0", "--trace"], timeout=12, text=True)
         stats(log, 13)
         assert fields(log, "video_crc32") == reference(path, [59, 0], True)
-        assert fields(log, "audio_crc32") == [zlib.crc32(bytes(1601 * 4))] * 2
+        assert fields(log, "audio_crc32") == [zlib.crc32(bytes(n * 4)) for n in (1602, 1601)]
         assert fields(log, "max_queue_lag_us")[0] <= 33367
-    print("silent 30000/1001 fps proxy and final frame match", flush=True)
+
+        # At 29.97 fps four boundaries out of every five fall between
+        # samples. A seek to frame one used to skip one stereo sample.
+        audible = Path(tmp) / "fractional.mov"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-f", "lavfi",
+            "-i", "sine=frequency=731:sample_rate=48000:duration=2.002",
+            "-c:v", "copy", "-c:a", "pcm_s16le", str(audible)
+        ], check=True)
+        with decoder(audible, "-ar", "48000", "-ac", "2", "-f", "s16le") as audio:
+            pcm = audio.stdout.read()
+            assert audio.wait() == 0
+        targets = [1, 2, 3, 4, 5, 59]
+        args = [player, audible, "--seek", "1", "--frames", "2", "--trace"]
+        for f in targets[1:]:
+            args += ["--jump", str(f)]
+        log = subprocess.check_output(args, text=True, timeout=20)
+        stats(log, 11)
+        assert fields(log, "start_frame") == targets
+        assert fields(log, "video_crc32") == reference(audible, targets, True)
+
+        def offset(f):
+            return 4 * (f * 48000 * 1001 // 30000)
+
+        assert len(pcm) == offset(60)
+        assert fields(log, "audio_crc32") == [
+            zlib.crc32(pcm[offset(f):offset(f + 1)]) for f in targets
+        ]
+    print("silent and audible 30000/1001 fps seeks match linear decode", flush=True)
 
 
 def sustained(player, path, frames):

@@ -1,12 +1,13 @@
 namespace player
 
-priv const USAGE: str = "Usage: rb-player PATH [--seek FRAME] [--frames COUNT] [--jump FRAME]... [--trace]\nFrames start at 0. Space pauses, arrows seek one second, Esc closes.\n"
+priv const USAGE: str = "Usage: rb-player PATH [--seek FRAME] [--frames COUNT] [--jump FRAME]... [--trace] [--paused]\nFrames start at 0. Space toggles playback. Comma and period step one frame. Arrows seek one second. Esc closes.\n"
 
 priv struct Options {
     start: u64 = 0
     length: u64
     jumps: Vec<u64> = []
     trace: bool = false
+    paused: bool = false
 }
 
 priv fn options(args: [str], frames: u64) -> Option<Options> {
@@ -15,6 +16,10 @@ priv fn options(args: [str], frames: u64) -> Option<Options> {
     while i < args.len() {
         let key = args[i].clone()
         i += 1
+        if key == "--paused" {
+            result.paused = true
+            continue
+        }
         if key == "--trace" {
             result.trace = true
             continue
@@ -40,6 +45,6 @@ test "seek targets are bounded before starting decoders" {
     assert(options(["--jump", "18446744073709551616"], 12).is_none())
     assert(options(["--seek"], 12).is_none())
     assert(options(["--unknown"], 12).is_none())
-    let parsed = options(["--seek", "11", "--frames", "1", "--jump", "0", "--trace"], 12) ?? Options { length: 0 }
-    assert(parsed.start == 11 && parsed.length == 1 && parsed.jumps[0] == 0 && parsed.trace)
+    let parsed = options(["--seek", "11", "--frames", "1", "--jump", "0", "--trace", "--paused"], 12) ?? Options { length: 0 }
+    assert(parsed.start == 11 && parsed.length == 1 && parsed.jumps[0] == 0 && parsed.trace && parsed.paused)
 }

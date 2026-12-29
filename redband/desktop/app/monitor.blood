@@ -1,0 +1,119 @@
+namespace desk
+
+priv fn timeline_end(s: State) -> u64 {
+    let end:u64 = 0
+    for item in s.p.clips {
+        if item.at+item.duration > end { end = item.at+item.duration }
+    }
+    end
+}
+
+priv fn read_scope(s: State) -> str {
+    let i = clip(s)
+    if i < s.p.clips.len() {
+        let item = s.p.clips[i]
+        if s.scope == "Layer" { return "layer:${item.id}" }
+        if s.scope == "Group" && item.group != "" { return "group:${item.group}" }
+    }
+    "all"
+}
+
+priv fn preview_key(s: State) -> str { "${s.p.revision}/${s.view.frame}/${read_scope(s)}" }
+
+priv fn cue_frame(mut s: State, now: u64) -> bool {
+    if s.view.screen != "Video" || s.p.clips.is_empty() { return false }
+    let key = preview_key(s)
+    if key != s.desired {
+        // A quick step forward and back can revisit the previous request
+        // before a new one starts. Fetch the original frame from disk again.
+        if s.pending.is_empty() || s.pending[0] != "render" { s.attempted = "" }
+        s.image = ""
+        s.desired = key.clone()
+        s.since = now
+        return true
+    }
+    // Wait for scrubbing to settle and collapse a series of edits into
+    // one frame. Failed previews stay stopped until a new key or retry.
+    if s.attempted != key && s.drag == "" && s.modal == "" && s.pending.is_empty() && now-s.since >= 160000000 {
+        if s.view.frame < timeline_end(s) {
+            request_frame(mut s)
+            return true
+        }
+        s.attempted = key.clone()
+    }
+    false
+}
+
+priv fn request_frame(mut s: State) {
+    if !s.pending.is_empty() { return }
+    let scope = read_scope(s)
+    let frame = s.view.frame
+    s.attempted = preview_key(s)
+    schedule(mut s,["render","$frame",scope])
+}
+
+priv fn selection_range(s: State) -> str {
+    if s.mark_in == 0 && s.mark_out == 0 { return "" }
+    let end = if s.mark_out == 0 { timeline_end(s) } else { s.mark_out }
+    "${s.mark_in}:$end"
+}
+
+priv fn next_cut(mut s: State, forward: bool) {
+    let current = s.view.frame
+    let best = if forward { timeline_end(s) } else { 0 }
+    for item in s.p.clips {
+        for f in [item.at,item.at+item.duration] {
+            if forward && f > current && f < best { best = f }
+            if !forward && f < current && f > best { best = f }
+        }
+    }
+    seek(mut s,best)
+}
+
+priv fn play_range(mut s: State) needs { std.sys.Env } {
+    let player = std.os.env("REDBAND_PLAYER") ?? ""
+    if player == "" { s.status = "Set REDBAND_PLAYER to the native player path."
+        return }
+    let end = timeline_end(s)
+    let start = s.view.frame
+    if start >= end { s.status = "Move the playhead into the edit."
+        return }
+    let limit = start+5*s.p.rate/s.p.denominator
+    if end > limit { end = limit }
+    let target = "desktop-preview-r${s.p.revision}-f$start"
+    schedule(mut s,["review",target,"$start:$end",player])
+}
+
+test "scrubbing coalesces and isolate follows the selected layer" {
+    let s = State {bin:"",p:Project {id:"demo",clips:[Clip {id:"a",src:"img",track:0,at:0,duration:100,group:"g"}]}}
+    s.view.screen = "Video"
+    s.view.selected = "a"
+    s.scope = "Layer"
+    assert(cue_frame(mut s,1000))
+    seek(mut s,24)
+    assert(cue_frame(mut s,100000000))
+    assert(!cue_frame(mut s,180000000))
+    assert(cue_frame(mut s,300000000))
+    assert(s.pending[1] == "24" && s.pending[2] == "layer:a")
+    s.scope = "Group"
+    assert(read_scope(s) == "group:g" && s.attempted != preview_key(s))
+    s.mark_in = 5
+    assert(selection_range(s) == "5:100")
+    next_cut(mut s,true)
+    assert(s.view.frame == 100)
+}
+
+
+test "returning to a previous frame before the debounce requests it again" {
+    let s = State {bin:"",p:Project {id:"demo",clips:[Clip {id:"a",src:"img",track:0,at:0,duration:100}]}}
+    s.view.screen = "Video"
+    s.desired = preview_key(s)
+    s.attempted = preview_key(s)
+    s.image = "cached.png"
+    seek(mut s,1)
+    assert(cue_frame(mut s,1000))
+    seek(mut s,0)
+    assert(cue_frame(mut s,2000))
+    assert(cue_frame(mut s,200000000))
+    assert(s.pending[1] == "0")
+}
