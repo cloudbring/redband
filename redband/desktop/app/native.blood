@@ -1,0 +1,73 @@
+namespace desk
+
+// SDL owns windows, native text composition and file drops. Cairo owns the
+// backing surface and Pango shapes native type, including fallback glyphs.
+priv extern service Native {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn error() -> std.ffi.CStr = "SDL_GetError"
+    fn quit() = "SDL_Quit"
+    fn window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow"
+    fn minimum(w: u64, x: i32, y: i32) = "SDL_SetWindowMinimumSize"
+    fn destroy(w: u64) = "SDL_DestroyWindow"
+    fn renderer(w: u64, index: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
+    fn free_renderer(r: u64) = "SDL_DestroyRenderer"
+    fn texture(r: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
+    fn free_texture(t: u64) = "SDL_DestroyTexture"
+    fn update(t: u64, rect: u64, pixels: u64, pitch: i32) -> i32 = "SDL_UpdateTexture"
+    fn copy(r: u64, t: u64, src: u64, dst: u64) -> i32 = "SDL_RenderCopy"
+    fn present(r: u64) = "SDL_RenderPresent"
+    fn poll(@ptr mut event: [u64], ms: i32) -> i32 = "SDL_WaitEventTimeout"
+    fn paste() -> u64 = "SDL_GetClipboardText"
+    fn typing() = "SDL_StartTextInput"
+    fn end_typing() = "SDL_StopTextInput"
+    fn free(ptr: u64) = "SDL_free"
+    fn length(p: u64) -> u64 = "strlen"
+    fn read(@ptr mut out: [u8], p: u64, size: u64) -> u64 = "memcpy"
+    fn surface(format: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create"
+    fn data(image: u64) -> u64 = "cairo_image_surface_get_data"
+    fn load(p: std.ffi.CStr) -> u64 = "cairo_image_surface_create_from_png"
+    fn png(image: u64, p: std.ffi.CStr) -> i32 = "cairo_surface_write_to_png"
+    fn width(image: u64) -> i32 = "cairo_image_surface_get_width"
+    fn height(image: u64) -> i32 = "cairo_image_surface_get_height"
+    fn flush(image: u64) = "cairo_surface_flush"
+    fn free_surface(image: u64) = "cairo_surface_destroy"
+    fn create(image: u64) -> u64 = "cairo_create"
+    fn release(c: u64) = "cairo_destroy"
+    fn save(c: u64) = "cairo_save"
+    fn restore(c: u64) = "cairo_restore"
+    fn translate(c: u64, x: f64, y: f64) = "cairo_translate"
+    fn scale(c: u64, x: f64, y: f64) = "cairo_scale"
+    fn source(c: u64, image: u64, x: f64, y: f64) = "cairo_set_source_surface"
+    fn paint(c: u64) = "cairo_paint"
+    fn color(c: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn rect(c: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn clip(c: u64) = "cairo_clip"
+    fn arc(c: u64, x: f64, y: f64, r: f64, start: f64, end: f64) = "cairo_arc"
+    fn fresh(c: u64) = "cairo_new_path"
+    fn fill(c: u64) = "cairo_fill"
+    fn start(c: u64, x: f64, y: f64) = "cairo_move_to"
+    fn line(c: u64, x: f64, y: f64) = "cairo_line_to"
+    fn curve(c: u64, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) = "cairo_curve_to"
+    fn weight(c: u64, w: f64) = "cairo_set_line_width"
+    fn stroke(c: u64) = "cairo_stroke"
+    fn layout(c: u64) -> u64 = "pango_cairo_create_layout"
+    fn font(s: std.ffi.CStr) -> u64 = "pango_font_description_from_string"
+    fn free_font(f: u64) = "pango_font_description_free"
+    fn font_size(f: u64, size: f64) = "pango_font_description_set_absolute_size"
+    fn set_font(l: u64, f: u64) = "pango_layout_set_font_description"
+    fn content(l: u64, s: std.ffi.CStr, len: i32) = "pango_layout_set_text"
+    fn ellipsis(l: u64, mode: i32) = "pango_layout_set_ellipsize"
+    fn constrain(l: u64, width: i32) = "pango_layout_set_width"
+    fn single(l: u64, value: i32) = "pango_layout_set_single_paragraph_mode"
+    fn show(c: u64, l: u64) = "pango_cairo_show_layout"
+    fn unref(o: u64) = "g_object_unref"
+}
+
+priv fn filename(p: u64) -> str needs { Native } {
+    if p == 0 { return "" }
+    let n = Native.length(p)
+    if n > 16384 { return "" }
+    let bytes: [u8; 16384] = [0; 16384]
+    let _ = Native.read(mut bytes,p,n)
+    std.bytes.to_str(bytes[0..n]) ?? ""
+}

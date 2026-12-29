@@ -1,0 +1,15 @@
+Package {
+    name: "desk"
+    caps: [.Fs,.Stdio,.Env,.Process,.Clock]
+    test_caps: [.Fs,.Stdio,.Env,.Process,.Clock]
+    ffi: Ffi {
+        symbols: ["SDL_*","cairo_*","pango_*","g_object_unref","gtk_*","g_free","objc_*","sel_registerName","strlen","memcpy"]
+        linux: Link { libs: ["SDL2","cairo","pangocairo-1.0","pango-1.0","gobject-2.0","gtk-3","glib-2.0"] }
+        macos: Link {
+            libs: ["SDL2","cairo","pangocairo-1.0","pango-1.0","gobject-2.0"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+            frameworks: ["Foundation","AppKit"]
+        }
+    }
+    batches: [Batch { name: "desk", include: ["app/*.blood"] }]
+}

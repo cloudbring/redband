@@ -1,0 +1,209 @@
+namespace player
+
+@derive(Copy)
+priv struct Stats {
+    shown: u64 = 0, drops: u64 = 0, stalls: u64 = 0, underruns: u64 = 0
+    lag: u64 = 0, peak: u64 = 0, pcm: u64 = 0
+}
+
+@derive(Copy)
+priv struct Device {
+    id: u32, renderer: u64, texture: u64
+}
+
+@derive(Copy)
+priv enum End {
+    Done { at: u64 }, Quit, Error, Seek { frame: u64, at: u64 }
+}
+
+priv fn segment(d: Device, path: str, m: Media, start: u64, count: u64, began: u64, trace: bool, mut stats: Stats)
+    -> End needs { Sdl, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let video = decoder(path, m, start, true)?
+    defer video.abort()
+    let audio = decoder(path, m, start, false)?
+    defer audio.abort()
+    defer Sdl.clear(d.id)
+    defer Sdl.pause(d.id, 1)
+    let v = Buffer { data: std.bytes.Bytes.new() }
+    let a = Buffer { data: std.bytes.Bytes.new() }
+    let event: [u64; 7] = [0; 7]
+    let last = began
+    let first = true
+    let previous: u64 = 0
+    let sent: u64 = 0
+    let empty = false
+    let paused = false
+    let limit = samples(m, count)
+    loop {
+        let left = Sdl.left(d.id).to_u64() / 4
+        let played = sent - left
+        let buffered = (v.data.len() - v.at) / PIXELS
+        let newest = previous + buffered.saturating_sub(1)
+        let frame = std.num.min(newest, at_sample(m, played))
+        while Sdl.poll(mut event) != 0 {
+            let kind = event[0] % 4294967296
+            if kind == 256 { return .Quit }
+            if kind == 768 {
+                let scan = event[2] % 4294967296
+                let step = m.rate / m.den
+                if scan == 41 { return .Quit }
+                if scan == 80 { return .Seek { frame: (start + frame).saturating_sub(step), at: std.sys.Clock.now() } }
+                if scan == 79 { return .Seek { frame: std.num.min(m.frames - 1, start + frame + step), at: std.sys.Clock.now() } }
+                if scan == 44 && !first {
+                    paused = !paused
+                    Sdl.pause(d.id, if paused { 1 } else { 0 })
+                    last = std.sys.Clock.now()
+                }
+            }
+        }
+        if paused {
+            Sdl.delay(10)
+            continue
+        }
+        if std.sys.Clock.now() - last > 5000000000 {
+            std.sys.Stdio.eprintln("Playback timed out. Check the file and audio output.")
+            return .Error
+        }
+        if sent > 0 && left == 0 && sent < limit {
+            if !empty { stats.underruns += 1 }
+            empty = true
+        } else { empty = false }
+
+        if !first && (played == limit || frame > previous) {
+            let next = if played == limit { count } else { frame }
+            stats.drops += next - previous - 1
+            if std.sys.Clock.now() - last > 2000000000 * m.den / m.rate { stats.stalls += 1 }
+            if next == count { return .Done { at: std.sys.Clock.now() } }
+            v.at += (next - previous) * PIXELS
+        }
+        if first || frame != previous {
+            if first {
+                if !fill(mut video, mut v, PIXELS, DEPTH * PIXELS)? { return .Error }
+                if v.data.len() < PIXELS { continue }
+            }
+            let pixels = v.data.view_of()[v.at..v.at + PIXELS]
+            if Sdl.update(d.texture, 0, pixels, 1280) != 0 ||
+                Sdl.copy(d.renderer, d.texture, 0, 0) != 0 { return .Error }
+            Sdl.present(d.renderer)
+            last = std.sys.Clock.now()
+            if first {
+                if trace { std.sys.Stdio.write_out("video_crc32=${std.hash.crc32(pixels)}\n")? }
+                std.sys.Stdio.write_out("start_frame=$start present_us=${(last - began) / 1000}\n")?
+            }
+            let position = sent - Sdl.left(d.id).to_u64() / 4
+            stats.lag = std.num.max(stats.lag, position.saturating_sub(samples(m, frame)) * 1000000 / 48000)
+            previous = frame
+            stats.shown += 1
+            first = false
+        }
+        // Never advance the audio clock beyond complete video frames.
+        // Seeking clears SDL and reaps both decoders before the next segment.
+        let ahead = std.num.min(DEPTH, count - previous)
+        if !fill(mut video, mut v, ahead * PIXELS, DEPTH * PIXELS)? { return .Error }
+        let ready = std.num.min(ahead, (v.data.len() - v.at) / PIXELS)
+        stats.peak = std.num.max(stats.peak, ready)
+        let target = samples(m, previous + ready)
+        let want = (target - sent) * 4
+        if want > 0 {
+            if !fill(mut audio, mut a, want, 4 * samples(m, DEPTH + 1))? { return .Error }
+            if a.data.len() - a.at >= want {
+                if Sdl.queue(d.id, a.data.view_of()[a.at..a.at + want], want.to_u32()) != 0 { return .Error }
+                if sent == 0 && trace {
+                    let pcm = a.data.view_of()[0..samples(m, 1) * 4]
+                    std.sys.Stdio.write_out("audio_crc32=${std.hash.crc32(pcm)}\n")?
+                }
+                a.at += want
+                if sent == 0 { Sdl.pause(d.id, 0) }
+                sent = target
+                stats.pcm = std.num.max(stats.pcm, Sdl.left(d.id).to_u64())
+            }
+        }
+        Sdl.delay(1)
+    }
+}
+
+priv fn sdl_error(what: str) -> u8 needs { Sdl, std.sys.Stdio } {
+    let detail = Sdl.error().to_str() ?? "unknown SDL error"
+    std.sys.Stdio.eprintln("Could not open $what. Check your display and sound settings. $detail")
+    3
+}
+
+priv fn play(args: [str]) -> u8 needs { Sdl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if args.len() == 0 || args[0] == "--help" {
+        std.sys.Stdio.write_out(USAGE)?
+        return if args.len() == 0 { 2 } else { 0 }
+    }
+    let path = args[0].clone()
+    let .Some(m) = probe(path)? else {
+        std.sys.Stdio.eprintln("Use a local MP4 with a constant frame rate and tracks starting at zero.")
+        return 2
+    }
+    let .Some(opts) = options(args[1..], m.frames) else {
+        std.sys.Stdio.eprintln("Check frame numbers against the ${m.frames} frames in this clip.")
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+
+    if Sdl.init(48) != 0 { return sdl_error("SDL") }
+    defer Sdl.quit()
+    let window = Sdl.window(c"Redband", 64, 64, 640, 360, 4)
+    if window == 0 { return sdl_error("the player window") }
+    defer Sdl.destroy(window)
+    let r = Sdl.renderer(window, -1, 0)
+    if r == 0 { return sdl_error("the display") }
+    defer Sdl.destroy_renderer(r)
+    let t = Sdl.texture(r, 376840196, 1, 320, 180)
+    if t == 0 { return sdl_error("the video texture") }
+    defer Sdl.destroy_texture(t)
+    let spec = Audio { rate: 48000, format: 32784, channels: 2, silence: 0, samples: 512,
+        padding: 0, size: 0, callback: 0, data: 0 }
+    let id = Sdl.open(0, 0, spec, 0, 0)
+    if id == 0 { return sdl_error("the audio device") }
+    defer Sdl.close(id)
+    let opening = std.sys.Clock.now()
+    if !prime(id) {
+        std.sys.Stdio.eprintln("Audio did not start. Select a working sound output.")
+        return 3
+    }
+    Sdl.pause(id, 1)
+    std.sys.Stdio.write_out("prime_us=${(std.sys.Clock.now() - opening) / 1000}\n")?
+    let d = Device { id, renderer: r, texture: t }
+    let stats = Stats {}
+    let start = opts.start
+    let jump: u64 = 0
+    let began = std.sys.Clock.now()
+    loop {
+        let count = std.num.min(opts.length, m.frames - start)
+        match segment(d, path, m, start, count, began, opts.trace, mut stats)? {
+            .Done { at } => {
+                if jump == opts.jumps.len() { break }
+                start = opts.jumps[jump]
+                jump += 1
+                began = at
+            },
+            .Quit => return 0,
+            .Error => {
+                std.sys.Stdio.eprintln("Playback stopped. Check the file for missing frames or audio and try again.")
+                return 4
+            },
+            .Seek { frame, at } => {
+                start = frame
+                began = at
+            }
+        }
+    }
+    std.sys.Stdio.write_out("shown=${stats.shown} drops=${stats.drops} stalls=${stats.stalls} underruns=${stats.underruns} max_queue_lag_us=${stats.lag} peak_frames=${stats.peak} peak_pcm_bytes=${stats.pcm}\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sdl } {
+        try { play(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Could not read $path. Check the path and install ffmpeg and ffprobe on PATH.")
+                2
+            }
+        }
+    }
+}

@@ -1,0 +1,154 @@
+namespace rb
+
+priv fn graph_index(p: Project, id: str) -> u64 {
+    for i in 0..p.nodes.len() { if p.nodes[i].id == id { return i } }
+    p.nodes.len()
+}
+
+priv fn producer(kind: str) -> bool { kind == "image" || kind == "google" || kind == "video" }
+
+priv fn contents(p: Project, kind: str, value: str) -> str {
+    if value.len() > 16000 { return "Shorten this prompt to 16000 bytes." }
+    if kind == "reference" {
+        let i = asset_index(p,value)
+        if i >= p.assets.len() || p.assets[i].kind != "image" { return "Choose an imported image as the reference." }
+    } else if kind != "prompt" && !producer(kind) { return "Choose prompt, reference, image, google or video." }
+    ""
+}
+
+// An explicit stack avoids recursion on long user-created chains.
+priv fn branch(p: Project, target: u64) -> Vec<u64> {
+    let ordered: Vec<u64> = []
+    let pending: Vec<u64> = [target]
+    let next = Vec.filled<u64>(p.nodes.len(),0)
+    let state = Vec.filled<u8>(p.nodes.len(),0)
+    while pending.len() > 0 {
+        let i = pending[pending.len()-1]
+        state[i] = 1
+        if next[i] < p.nodes[i].inputs.len() {
+            let j = graph_index(p,p.nodes[i].inputs[next[i]])
+            next[i] += 1
+            if j == p.nodes.len() || state[j] == 1 { return [] }
+            if state[j] == 0 { pending.push(j) }
+        } else {
+            let _ = pending.pop() ?? { return [] }
+            state[i] = 2
+            ordered.push(i)
+        }
+    }
+    move ordered
+}
+
+priv fn wire(mut p: Project, src: u64, dst: u64, connect: bool) -> str {
+    if dst >= p.nodes.len() { return "Choose an existing destination." }
+    let id = p.nodes[src].id.clone()
+    for i in 0..p.nodes[dst].inputs.len() {
+        if p.nodes[dst].inputs[i] == id {
+            if connect { return "These nodes are already connected." }
+            let _ = p.nodes[dst].inputs.remove(i) ?? { return "Unknown connection." }
+            return ""
+        }
+    }
+    if !connect { return "Unknown connection." }
+    if !producer(p.nodes[dst].kind) || p.nodes[src].kind == "video" {
+        return "An image or video node accepts text and images. Video outputs go on the timeline."
+    }
+    if p.nodes[dst].inputs.len() >= 16 { return "Use at most 16 inputs per node." }
+    if p.nodes[dst].kind == "video" && p.nodes[src].kind != "prompt" {
+        for other in p.nodes[dst].inputs {
+            let j = graph_index(p,other)
+            if j == p.nodes.len() || p.nodes[j].kind != "prompt" { return "Use a single first frame for video." }
+        }
+    }
+    p.nodes[dst].inputs.push(move id)
+    if branch(p,dst).is_empty() {
+        let _ = p.nodes[dst].inputs.pop() ?? { return "Unknown connection." }
+        return "This connection would create a cycle."
+    }
+    ""
+}
+
+priv fn graph_edit(mut p: Project, a: Vec<str>) -> str {
+    let bad = "Check the node command and arguments."
+    if a.len() < 2 || !valid(a[1]) { return bad }
+    let i = graph_index(p,a[1])
+    let op = a[0]
+    if op == "node.create" && a.len() == 6 {
+        if i != p.nodes.len() { return "Choose a unique node ID." }
+        let err = contents(p,a[2],a[3])
+        if err != "" { return err }
+        let x = std.num.parse_i64(a[4]) ?? { return bad }
+        let y = std.num.parse_i64(a[5]) ?? { return bad }
+        p.nodes.push(Node {id:a[1].clone(), kind:a[2].clone(), text:a[3].clone(), x:x, y:y})
+        return ""
+    }
+    if i == p.nodes.len() { return "Unknown node." }
+    match op {
+        "node.get" if a.len() == 2 => { return std.json.encode(p.nodes[i].clone()) }
+        "node.set" if a.len() == 3 => {
+            let err = contents(p,p.nodes[i].kind,a[2])
+            if err != "" { return err }
+            p.nodes[i].text = a[2].clone()
+        }
+        "node.move" if a.len() == 4 => {
+            let x = std.num.parse_i64(a[2]) ?? { return bad }
+            let y = std.num.parse_i64(a[3]) ?? { return bad }
+            p.nodes[i].x = x
+            p.nodes[i].y = y
+        }
+        "node.group" if a.len() == 3 && (valid(a[2]) || a[2] == "") => { p.nodes[i].group = a[2].clone() }
+        "node.connect" | "node.disconnect" if a.len() == 3 => {
+            let dst = graph_index(p,a[2])
+            return wire(mut p,i,dst,op == "node.connect")
+        }
+        "node.remove" if a.len() == 2 => {
+            for n in p.nodes {
+                if n.inputs.contains(a[1]) { return "Disconnect the outgoing wires before removing this node." }
+            }
+            for c in p.clips { if c.node == a[1] { return "Remove this node's clip pins first." } }
+            let _ = p.nodes.remove(i) ?? { return bad }
+        }
+        "node.select" if a.len() == 3 && p.nodes[i].takes.contains(a[2]) => {
+            p.nodes[i].selected = a[2].clone()
+        }
+        "node.compare" if a.len() == 4 => {
+            let assets: Vec<Asset> = []
+            for id in [a[2].clone(),a[3].clone()] {
+                let j = asset_index(p,id)
+                if !p.nodes[i].takes.contains(id) || j >= p.assets.len() { return "Choose two existing takes." }
+                assets.push(p.assets[j].clone())
+            }
+            return "{\"takes\":${std.json.encode(assets)}}"
+        }
+        "node.pin" if a.len() == 3 || a.len() == 4 => {
+            let take = if a.len() == 4 { a[3].clone() } else { p.nodes[i].selected.clone() }
+            let j = clip_index(p,a[2])
+            if j == p.clips.len() || !p.nodes[i].takes.contains(take) { return "Choose a clip and an existing take." }
+            let c = p.clips[j].clone()
+            c.src = move take
+            c.node = a[1].clone()
+            let msg = check_clip(p,c)
+            if msg != "" { return msg }
+            p.clips[j] = move c
+        }
+        _ => { return bad }
+    }
+    ""
+}
+
+test "graph checks ports and cycles and visits shared inputs once" {
+    let p = Project {id:"g"}
+    for kind in ["prompt","image","google","video"] {
+        assert(graph_edit(mut p,["node.create",kind.clone(),kind.clone(),"light","-1","0"]) == "")
+    }
+    assert(graph_edit(mut p,["node.connect","prompt","image"]) == "")
+    assert(graph_edit(mut p,["node.connect","image","google"]) == "")
+    assert(graph_edit(mut p,["node.connect","google","image"]) != "")
+    assert(graph_edit(mut p,["node.connect","prompt","google"]) == "")
+    assert(graph_edit(mut p,["node.connect","google","video"]) == "")
+    assert(graph_edit(mut p,["node.connect","image","video"]) != "")
+    assert(graph_edit(mut p,["node.connect","video","image"]) != "")
+    assert(branch(p,3) == [0,1,2,3])
+    assert(graph_edit(mut p,["node.remove","prompt"]) != "")
+    assert(graph_edit(mut p,["node.disconnect","prompt","image"]) == "")
+}

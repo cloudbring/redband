@@ -1,0 +1,156 @@
+namespace desk
+
+priv fn media(c: u64, mut s: State, x: i64, y: i64, w: i64, bottom: i64) needs { Native } {
+    let at = y
+    if s.p.assets.is_empty() {
+        label(c,x,at,w,"Drop media or choose Import.",QUIET)
+        return
+    }
+    for i in 0..s.p.assets.len() {
+        if i.to_i64() < s.scroll { continue }
+        if at+50 > bottom { break }
+        let a = s.p.assets[i].clone()
+        let name = "asset ${a.id}"
+        let highlight = s.focus == name || s.hover == name
+        target(mut s,name,x,at,w,48)
+        box(c,x,at,w,48,if highlight { HOVER } else { PANEL },7)
+        if s.focus == name { box(c,x,at,3,48,ACCENT) }
+        let color = if a.audio && a.kind == "audio" { GREEN } else if a.kind == "image" { BLUE } else { PINK }
+        box(c,x+10,at+9,34,30,EDGE,4)
+        if !a.path.ends_with(".png") || !picture(c,a.path,x+10,at+9,34,30) {
+            label(c,x+19,at+15,21,if a.kind == "audio" { "♫" } else { "▸" },color,15)
+        }
+        label(c,x+56,at+6,w-64,a.id,FG)
+        label(c,x+56,at+25,w-64,if a.frames == 0 { a.kind.clone() } else { "${a.kind}    ${a.frames} fr" },QUIET,11)
+        at += 54
+    }
+}
+
+priv fn sidebar(c: u64, mut s: State) needs { Native } {
+    box(c,17,19,25,25,ACCENT,7)
+    label(c,24,22,20,"R",BG,14,true)
+    label(c,52,21,166,"Redband",FG,15,true)
+    let y: i64 = 72
+    for name in ["Home","Library","Canvas","Video"] {
+        let text = match name {
+            "Home" => "⌂     Home"
+            "Library" => "▤     Library"
+            "Canvas" => "◇     Canvas"
+            _ => "▷     Video editor"
+        }
+        button(c,mut s,"go $name",12,y,208,text,if name == s.view.screen { HOVER } else { BG },34)
+        y += 37
+    }
+    box(c,19,240,190,1,HOVER)
+    label(c,22,261,157,"Project",QUIET,12)
+    label(c,22,291,188,s.p.id,FG,14,true)
+    label(c,22,316,189,"Revision ${s.p.revision}  ·  Local",QUIET,12)
+    button(c,mut s,"go Settings",12,s.h-57,208,"⚙     Settings",if s.view.screen == "Settings" { HOVER } else { BG },36)
+    box(c,232,8,s.w-240,s.h-16,FACE,12)
+    label(c,254,25,s.w-693,"${s.p.id}    /    ${s.view.screen}",FG,14,true)
+    button(c,mut s,"Search",s.w-445,18,209,"Search or run a command")
+    button(c,mut s,"undo",s.w-228,18,59,"Undo")
+    button(c,mut s,"redo",s.w-165,18,58,"Redo")
+    button(c,mut s,"Import",s.w-103,18,87,"Import",FG)
+    box(c,232,59,s.w-240,1,HOVER)
+}
+
+priv fn workspace(c: u64, mut s: State) needs { Native } {
+    sidebar(c,mut s)
+    match s.view.screen {
+        "Canvas" => canvas(c,mut s)
+        "Library" => {
+            label(c,267,100,300,"Library",FG,24,true)
+            label(c,267,144,580,"Select an image to reference it, or a video to open the timeline.",QUIET)
+            media(c,mut s,267,186,s.w-318,s.h-34)
+        }
+        "Settings" => {
+            label(c,267,100,300,"Settings",FG,24,true)
+            label(c,267,164,245,"API keys",FG,16,true)
+            let y: i64 = 206
+            for provider in ["OpenAI","Google","Kling"] {
+                box(c,267,y,s.w-318,54,PANEL,8)
+                label(c,288,y+17,213,provider,FG,14,true)
+                label(c,516,y+18,s.w-600,if s.pretend { "Offline fixture" } else { "Local credential required" },QUIET)
+                y += 62
+            }
+            label(c,267,y+16,s.w-324,"Manage credentials in the native broker. Never paste a key into a prompt.",SOFT)
+        }
+        _ => {
+            label(c,267,96,380,"Create",FG,24,true)
+            let w = (s.w-340)/3
+            let x: i64 = 267
+            for name in ["Canvas","Video","Library"] {
+                let title = if name == "Video" { "Video editor" } else { name.clone() }
+                let sub = if name == "Video" { "${s.p.clips.len()} clips" } else if name == "Canvas" { "${s.p.nodes.len()} nodes" } else { "${s.p.assets.len()} assets" }
+                let id = "open $name"
+                target(mut s,id,x,150,w,130)
+                box(c,x,150,w,130,if s.focus == id { ACCENT } else { EDGE },12)
+                box(c,x+1,151,w-2,128,if s.hover == id { HOVER } else { PANEL },11)
+                label(c,x+18,166,44,if name == "Video" { "▷" } else if name == "Canvas" { "◇" } else { "▤" },if name == "Video" { PINK } else if name == "Canvas" { ACCENT } else { BLUE },23)
+                label(c,x+18,213,w-34,title,FG,16,true)
+                label(c,x+18,241,w-34,sub,QUIET,12)
+                x += w+12
+            }
+            label(c,267,324,s.w-342,"Project media",FG,17,true)
+            media(c,mut s,267,368,s.w-318,s.h-44)
+        }
+    }
+}
+
+priv fn sheet(c: u64, mut s: State) needs { Native } {
+    s.hits.clear()
+    Native.color(c,0.0,0.0,0.0,0.6)
+    Native.paint(c)
+    let x = s.w/2-228
+    let y = s.h/2-151
+    box(c,x,y,456,302,EDGE,14)
+    box(c,x+1,y+1,454,300,PANEL,13)
+    label(c,x+24,y+21,337,s.modal,FG,18,true)
+    button(c,mut s,"Cancel",x+368,y+17,68,"Close",HOVER)
+    if s.modal == "Export" {
+        label(c,x+24,y+70,404,"MP4     ·     ${s.p.width} × ${s.p.height}     ·     ${s.p.rate}/${s.p.denominator} fps",FG)
+        label(c,x+24,y+110,404,"Revision ${s.p.revision}    /    Entire timeline",QUIET)
+        label(c,x+24,y+141,404,"File name without extension",SOFT)
+    } else if s.modal == "Confirm" {
+        label(c,x+24,y+73,404,"Offline generation   ·   Limit ${s.cents} cents",FG)
+        for i in 0..5 {
+            let row = s.scroll.to_u64()+i
+            if row >= s.details.len() { break }
+            label(c,x+24,y+103+i.to_i64()*21,404,s.details[row],SOFT,12)
+        }
+        label(c,x+24,y+217,404,"Scroll to inspect steps. No payment will be sent.",GREEN,12)
+    } else if s.modal == "Takes" {
+        let i = selected(s)
+        if i < s.p.nodes.len() {
+            let n = s.p.nodes[i].clone()
+            if n.takes.is_empty() { label(c,x+24,y+80,404,"No takes yet. Run this node first.",QUIET) }
+            for k in 0..n.takes.len() {
+                if k.to_i64() < s.scroll { continue }
+                let at = y+68+(k.to_i64()-s.scroll)*36
+                if at > y+246 { break }
+                let id = n.takes[k]
+                button(c,mut s,"take $id",x+24,at,406,id,if id == n.selected { ACCENT } else { HOVER })
+            }
+        }
+        return
+    } else if s.modal == "Search" {
+        label(c,x+24,y+75,408,"Home   Library   Canvas   Video   Settings   Import",SOFT)
+        label(c,x+24,y+104,408,"Undo   Redo   Export   Preview   Prompt   Title",SOFT)
+        label(c,x+24,y+132,408,"Or enter a node ID to center it on the canvas.",QUIET)
+    } else {
+        label(c,x+24,y+77,406,"Press Return to apply, or Escape to cancel.",QUIET)
+        if s.modal == "Pin to clip" { label(c,x+24,y+110,406,"Enter the destination clip ID. This replaces its source.",SOFT) }
+        if s.modal == "Group" { label(c,x+24,y+110,406,"Use the same name to group nodes. Clear to ungroup.",SOFT) }
+    }
+    if s.modal != "Confirm" {
+        box(c,x+23,y+167,410,43,ACCENT,7)
+        box(c,x+24,y+168,408,41,BG,6)
+        if s.all { box(c,x+33,y+176,388,25,0x35466c,4) }
+        let left = s.input[0..s.cursor]
+        let right = s.input[s.cursor..s.input.len()]
+        let start = if left.len() > 38 { std.text.floor_char_boundary(left,left.len()-38) } else { 0 }
+        label(c,x+35,y+180,385,"${left[start..left.len()]}│$right",FG)
+    }
+    button(c,mut s,"Apply",x+315,y+246,118,if s.modal == "Export" { "Export MP4" } else if s.modal == "Confirm" { "Confirm" } else { "Apply" },FG)
+}

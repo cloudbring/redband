@@ -1,0 +1,45 @@
+namespace player
+
+priv const USAGE: str = "Usage: rb-player PATH [--seek FRAME] [--frames COUNT] [--jump FRAME]... [--trace]\nFrames start at 0. Space pauses, arrows seek one second, Esc closes.\n"
+
+priv struct Options {
+    start: u64 = 0
+    length: u64
+    jumps: Vec<u64> = []
+    trace: bool = false
+}
+
+priv fn options(args: [str], frames: u64) -> Option<Options> {
+    let result = Options { length: frames }
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        if key == "--trace" {
+            result.trace = true
+            continue
+        }
+        if i == args.len() { return .None }
+        let n = std.num.parse_u64(args[i]) ?? std.u64.MAX
+        if key == "--frames" && n > 0 && n <= frames {
+            result.length = n
+        } else if key == "--seek" && n < frames {
+            result.start = n
+        } else if key == "--jump" && n < frames {
+            result.jumps.push(n)
+        } else { return .None }
+        i += 1
+    }
+    .Some(move result)
+}
+
+test "seek targets are bounded before starting decoders" {
+    assert(options(["--seek", "-1"], 12).is_none())
+    assert(options(["--seek", "12"], 12).is_none())
+    assert(options(["--frames", "0"], 12).is_none())
+    assert(options(["--jump", "18446744073709551616"], 12).is_none())
+    assert(options(["--seek"], 12).is_none())
+    assert(options(["--unknown"], 12).is_none())
+    let parsed = options(["--seek", "11", "--frames", "1", "--jump", "0", "--trace"], 12) ?? Options { length: 0 }
+    assert(parsed.start == 11 && parsed.length == 1 && parsed.jumps[0] == 0 && parsed.trace)
+}

@@ -1,0 +1,88 @@
+namespace rb
+
+// A reusable presenter layout. A change of illustration updates the camera
+// placement and its timing in one undoable edit. The result is ordinary clips.
+@derive(std.Json)
+pub struct Panel {
+    id: str
+    src: str
+    at: u64
+    duration: u64
+    motion: str = "still"
+    prompt: str = ""
+    group: str = ""
+}
+
+@derive(std.Json)
+pub struct Story {
+    presenter: str
+    voice: str
+    duration: u64
+    panel_width: u64
+    panels: Vec<Panel>
+}
+
+priv fn presenter(mut p: Project, story: Story, at: u64, end: u64, side: bool) -> str {
+    if at == end { return "" }
+    let shift = if side { -(story.panel_width/2).to_i64() } else { 0 }
+    let c = Clip { id:"host_$at",src:story.presenter.clone(),at:at,duration:end-at,offset:at,track:0,gain:0,x:shift,group:"presenter" }
+    let msg = check_clip(p,c)
+    if msg == "" { p.clips.push(move c) }
+    msg
+}
+
+pub fn compose(mut p: Project, data: str) -> str {
+    let story = std.json.decode<Story>(data) ?? { return "Check the story JSON." }
+    if story.panel_width == 0 || story.panel_width%4 != 0 || story.panel_width >= p.width { return "Set a panel width divisible by four within the canvas." }
+    let voice = Clip { id:"voice",src:story.voice.clone(),track:2,at:0,duration:story.duration,group:"dialogue" }
+    let issue = check_clip(p,voice)
+    if issue != "" { return issue }
+    if !p.assets[asset_index(p,voice.src)].audio { return "Choose a dialogue track with audio." }
+    if !p.clips.is_empty() { return "Start with an empty timeline." }
+    let last:u64 = 0
+    let start:u64 = 0
+    for b in story.panels {
+        if b.at < last || b.at >= story.duration || b.duration == 0 || b.duration > story.duration-b.at {
+            return "Place panels in order within the timeline, without overlaps."
+        }
+        if b.at > last {
+            let first = presenter(mut p,story,start,last,true)
+            if first != "" { return first }
+            let wide = presenter(mut p,story,last,b.at,false)
+            if wide != "" { return wide }
+            start = b.at
+        }
+        let c = Clip { id:"panel_${b.id}",src:b.src.clone(),track:1,at:b.at,duration:b.duration,
+            x:(p.width-story.panel_width).to_i64(),width:story.panel_width,height:p.height,group:b.group.clone(),gain:0 }
+        if b.motion != "still" && b.duration > 1 {
+            if b.motion != "push" && b.motion != "pull" { return "Use still, push or pull." }
+            let zoom = b.motion == "push"
+            c.motion = [MotionKey { at:0,scale:if zoom { 100 } else { 104 },ease:"smooth" },
+                        MotionKey { at:(b.duration-1).to_i64(),scale:if zoom { 104 } else { 100 } }]
+        }
+        if clip_index(p,c.id) != p.clips.len() { return "Duplicate panel ID." }
+        let msg = check_clip(p,c)
+        if msg != "" { return msg }
+        if b.prompt != "" {
+            let x = ((p.nodes.len()/2)%6*680).to_i64()
+            let y = (p.nodes.len()/12*260).to_i64()
+            let src = "brief_${b.id}"
+            let out = "art_${b.id}"
+            if b.prompt.len() > 16000 || graph_index(p,src) < p.nodes.len() || graph_index(p,out) < p.nodes.len() {
+                return "Choose a shorter brief and unique graphic ID."
+            }
+            if p.assets[asset_index(p,b.src)].kind != "image" { return "Use an image for the approved artwork." }
+            p.nodes.push(Node { id:src.clone(),kind:"prompt",text:b.prompt.clone(),group:b.group.clone(),x:x,y:y })
+            p.nodes.push(Node { id:out.clone(),kind:"image",inputs:[src.clone()],takes:[b.src.clone()],selected:b.src.clone(),group:b.group.clone(),x:x+320,y:y })
+            c.node = move out
+        }
+        p.clips.push(move c)
+        last = b.at+b.duration
+    }
+    let part = presenter(mut p,story,start,last,true)
+    if part != "" { return part }
+    let wide = presenter(mut p,story,last,story.duration,false)
+    if wide != "" { return wide }
+    p.clips.push(move voice)
+    ""
+}

@@ -1,0 +1,252 @@
+namespace rb
+
+@derive(std.Json)
+priv struct SocketRequest {
+    version: u64
+    id: str
+    token: str
+    project: str
+    op: str
+    args: Vec<str> = []
+    revision: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct TransportOperation {
+    name: str
+    permission: str
+    usage: str
+}
+
+priv fn transport_op(name: str, permission: str, usage: str) -> TransportOperation {
+    TransportOperation { name:name.clone(), permission:permission.clone(), usage:usage.clone() }
+}
+
+// Explicit allowlist. Adding a dispatcher entry never implicitly grants it to agents.
+priv fn transport_catalog() -> Vec<TransportOperation> {
+    [
+        transport_op("capabilities","read",""),
+        transport_op("command.list","read",""),
+        transport_op("command.describe","read","OP"),
+        transport_op("project.get","read","[REVISION]"),
+        transport_op("session.set","session-edit","SESSION_ID JSON"),
+        transport_op("cache.trim","edit","BYTES"),
+        transport_op("session.snapshot","session","SESSION_ID"),
+        transport_op("node.get","read","ID"),
+        transport_op("node.compare","read","ID TAKE_A TAKE_B"),
+        transport_op("node.status","read","QUOTE"),
+        transport_op("events.watch","read",""),
+        transport_op("render","read","FRAME SCOPE [manifest|tree]"),
+        transport_op("cache.status","read",""),
+        transport_op("export.plan","read","[START:END]"),
+        transport_op("resource.get","read","URI"),
+        transport_op("undo","edit",""),
+        transport_op("redo","edit",""),
+        transport_op("clip.put","edit","CLIP_JSON"),
+        transport_op("clip.add","edit","ID SOURCE TRACK AT DURATION [OFFSET]"),
+        transport_op("clip.move","edit","ID TRACK AT"),
+        transport_op("clip.trim","edit","ID OFFSET DURATION"),
+        transport_op("clip.snap","edit","ID AT DISTANCE"),
+        transport_op("clip.split","edit","ID FRAME NEW_ID"),
+        transport_op("clip.replace","edit","ID SOURCE"),
+        transport_op("clip.group","edit","ID GROUP"),
+        transport_op("clip.audio","edit","ID GAIN FADE_IN FADE_OUT"),
+        transport_op("clip.remove","edit","ID"),
+        transport_op("clip.ripple","edit","ID"),
+        transport_op("asset.title","edit","ID TEXT"),
+        transport_op("story.compose","edit","STORY_JSON"),
+        transport_op("audio.dialogue","edit","ID HOST GUEST SEGMENTS_JSON"),
+        transport_op("node.create","edit","ID KIND TEXT X Y"),
+        transport_op("node.set","edit","ID TEXT"),
+        transport_op("node.move","edit","ID X Y"),
+        transport_op("node.group","edit","ID GROUP"),
+        transport_op("node.pin","edit","ID CLIP [TAKE]"),
+        transport_op("node.remove","edit","ID"),
+        transport_op("node.connect","edit","SOURCE TARGET"),
+        transport_op("node.disconnect","edit","SOURCE TARGET"),
+        transport_op("node.select","edit","ID TAKE"),
+        transport_op("asset.ingest","files","ID PATH"),
+        transport_op("asset.relink","files","ID PATH"),
+        transport_op("export","export","NAME [START:END]"),
+        transport_op("reel.part","export","FRAMES INDEX"),
+        transport_op("reel.finish","export","FRAMES NAME"),
+        transport_op("batch","edit","JSON_ARRAY_OF_ARGV")
+    ]
+}
+
+priv fn permitted(rights: Vec<str>) -> Vec<TransportOperation> {
+    let allowed = Vec.new<TransportOperation>()
+    let session = for right in rights {
+        if right.starts_with("session=") { break true }
+    } else { false }
+    for item in transport_catalog() {
+        if rights.contains(item.permission) || (session && (item.permission == "session" || (item.permission == "session-edit" && rights.contains("edit")))) {
+            allowed.push(item.clone())
+        }
+    }
+    move allowed
+}
+
+priv fn transport_read(permission: str) -> bool {
+    permission == "read" || permission == "session"
+}
+
+priv fn allows_batch(args: Vec<str>, allowed: Vec<TransportOperation>) -> bool {
+    if args.len() != 1 { return false }
+    let rows = std.json.decode<Vec<Vec<str>>>(args[0]) ?? { return false }
+    if rows.is_empty() || rows.len() > 256 { return false }
+    for row in rows {
+        if row.is_empty() { return false }
+        let ok = for item in allowed {
+            if item.name == row[0] && item.permission == "edit" &&
+                (item.name.starts_with("clip.") || item.name.starts_with("node.") || item.name == "asset.title") {
+                break true
+            }
+        } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn problem(id: str, code: str, message: str) -> str {
+    "{\"version\":1,\"id\":${std.json.encode(id)},\"error\":{\"code\":\"$code\",\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn reply_json(id: str, result: str) -> str {
+    "{\"version\":1,\"id\":${std.json.encode(id)},\"result\":$result}"
+}
+
+priv fn has_error(json: str) -> bool {
+    let cursor = std.json.Cursor.new(json)
+    (cursor.get_field("error") ?? .None).is_some()
+}
+
+priv fn run_request(q: SocketRequest, argv: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
+    let result = dispatch(argv)?
+    let doc = std.json.Doc.parse(result) ?? { return problem(q.id,"invalid_result","Check the project response.") }
+    if doc.root().get("error") is .Some(err) {
+        return problem(q.id,"command_failed",err.as_str() ?? err.encode())
+    }
+    reply_json(q.id,result)
+}
+
+// A crash between dispatch and completion leaves a durable pending record. Never
+// apply that intent a second time, even if the connection was lost before reply.
+priv fn apply_once(ep: Endpoint, actor: str, q: SocketRequest, argv: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
+    let key = digest("$actor/${q.id}")
+    let path = "${ep.dir}/request-$key"
+    let fingerprint = digest(std.json.encode(argv))
+    let prefix = "$fingerprint\n"
+    if std.sys.Fs.exists(path)? {
+        let record = std.sys.Fs.read_text(path)?
+        if !record.starts_with(prefix) {
+            return problem(q.id,"id_conflict","Use a new request ID for a new operation.")
+        }
+        if record.len() == prefix.len() {
+            return problem(q.id,"pending","Check project state before issuing another edit.")
+        }
+        return record[prefix.len()..record.len()].clone()
+    }
+    std.sys.Fs.write_durable(path,prefix,.Stable)?
+    let reply = run_request(q,argv) ?? {
+        return problem(q.id,"pending","Check the project and local storage before issuing another edit.")
+    }
+    std.sys.Fs.write_durable(path,"$prefix$reply",.Stable)?
+    reply
+}
+
+// Reject ambiguous or misspelled fields instead of silently dropping a precondition.
+priv fn known_fields(obj: std.json.DocNode, keys: Vec<str>) -> bool {
+    if !obj.is_object() || obj.len() > keys.len() { return false }
+    let seen = Vec.new<str>()
+    let fields = obj.fields()
+    loop {
+        let .Some(field) = fields.next(obj) else { break }
+        let key = field.key_str()
+        if !keys.contains(key) || seen.contains(key) { return false }
+        seen.push(move key)
+    }
+    true
+}
+
+priv fn handle(ep: Endpoint, text: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
+    let bad = problem("","bad_request","Send one framed JSON request with version, id, token, project, op, args and optional revision.")
+    let doc = std.json.Doc.parse_with(text,std.json.ParseOptions { max_depth:4, surrogates:.Reject }) ?? { return bad }
+    if !known_fields(doc.root(),["version","id","token","project","op","args","revision"]) { return bad }
+    let q = doc.decode<SocketRequest>() ?? { return bad }
+    if !valid(q.id) { return problem("","bad_request","Use a short alphanumeric request ID with hyphens or underscores.") }
+    if q.version != 1 { return problem(q.id,"version","Use protocol version 1.") }
+    let actor = digest(q.token)
+    let rights = authorize(ep,actor)
+    if q.project != ep.project || !rights.contains("read") {
+        audit(ep,"unknown","request","denied")?
+        return problem(q.id,"denied","Check your project and grant.")
+    }
+    let allowed = permitted(rights)
+    let permission = ""
+    for item in allowed {
+        if q.op == item.name { permission = item.permission.clone() }
+    }
+    let wrong_session = (q.op == "session.snapshot" || q.op == "session.set") &&
+        (q.args.is_empty() || !rights.contains("session=${q.args[0]}"))
+    if permission == "" || wrong_session || (q.op == "batch" && !allows_batch(q.args,allowed)) {
+        audit(ep,actor,"request","denied")?
+        return problem(q.id,"denied","Choose a permitted operation from command.list.")
+    }
+    let current = std.sys.Fs.read_text("project.json")?
+    if (std.json.Cursor.new(current).str_or("id","") ?? "") != ep.project {
+        return problem(q.id,"project_changed","Restart the server in the intended project.")
+    }
+    audit(ep,actor,q.op,"allowed")?
+    if q.op == "command.list" { return reply_json(q.id,std.json.encode(allowed)) }
+    if q.op == "command.describe" {
+        for item in allowed {
+            if q.args.len() == 1 && q.args[0] == item.name { return reply_json(q.id,std.json.encode(item)) }
+        }
+        return problem(q.id,"bad_request","Choose a command from command.list.")
+    }
+    let argv = Vec.new<str>()
+    if q.revision is .Some(rev) {
+        argv.push("--revision")
+        argv.push("$rev")
+    } else if !transport_read(permission) {
+        return problem(q.id,"revision_required","Include the current project revision.")
+    }
+    argv.push(q.op.clone())
+    for arg in q.args { argv.push(arg.clone()) }
+    if transport_read(permission) { return run_request(q,argv)? }
+    apply_once(ep,actor,q,argv)?
+}
+
+priv fn socket_call(ep: Endpoint, token: str, a: Vec<str>) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let i: u64 = 1
+    let id = ""
+    let rev: Option<u64> = .None
+    while i+1 < a.len() {
+        if a[i] == "--id" { id = a[i+1].clone() }
+        else if a[i] == "--revision" {
+            let n = std.num.parse_u64(a[i+1]) ?? { std.sys.Stdio.eprintln("Use an integer revision."); return 2 }
+            rev = .Some(n)
+        } else { break }
+        i += 2
+    }
+    if i >= a.len() || a[i].starts_with("--") || (rev.is_some() && id == "") {
+        std.sys.Stdio.eprintln("Use call [--id ID --revision N] OP [ARGS].")
+        return 2
+    }
+    if id == "" { id = random_hex(16)? }
+    let q = SocketRequest { version:1, id, project:ep.project.clone(), token:token.clone(), op:a[i].clone(), args:a.slice(i+1,a.len()), revision:rev }
+    let reply = exchange(ep,std.json.encode(q)) ?? {
+        problem(q.id,"unavailable","Check the project server. Retry edits only with the same ID.")
+    }
+    std.sys.Stdio.write_out("$reply\n")?
+    if has_error(reply) { 1 } else { 0 }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "rb"
+    caps: [.Fs, .Net, .Stdio, .Env, .Process, .Clock, .Random]
+    test_caps: [.Fs, .Net, .Stdio, .Env, .Process, .Clock, .Random]
+    batches: [Batch { name: "rb", include: ["core/*.blood"] }]
+}

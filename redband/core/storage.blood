@@ -1,0 +1,120 @@
+namespace rb
+
+pub fn digest(value: str) -> str { std.enc.hex_32(std.hash.blake3(value)) }
+
+pub fn valid(id: str) -> bool {
+    if id.len() == 0 || id.len() > 96 { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+pub fn error(message: str) -> str { "{\"error\":${std.json.encode(message)}}" }
+
+pub fn number(s: str) -> u64 { std.num.parse_u64(s) ?? std.u64.MAX }
+
+pub fn run(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: "."
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 86400000000000
+    })?
+}
+
+pub fn success(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code(c) => c == 0 && !out.timed_out
+        _ => false
+    }
+}
+
+pub fn file_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.hash.Blake3.new()
+    let chunk = std.bytes.Bytes.with_capacity(1048576)
+    let offset:u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(file,offset,1048576,mut chunk)?
+        if n == 0 { break }
+        hash.update(chunk.view_of())
+        offset += n
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+pub fn asset_index(p: Project, id: str) -> u64 {
+    for i in 0..p.assets.len() { if p.assets[i].id == id { return i } }
+    p.assets.len()
+}
+
+pub fn ingest(mut p: Project, id: str, path: str, relink: bool) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let i = asset_index(p,id)
+    if !valid(id) || relink != (i < p.assets.len()) { return "Check the asset ID." }
+    let parts = path.split(".")
+    let ext = parts[parts.len()-1]
+    if !valid(ext) || ext.len() > 8 || !std.sys.Fs.exists(path)? { return "Choose an existing media file with an extension." }
+    let tmp = "media/.import.$ext"
+    let size = std.sys.Fs.copy_file(path,tmp)?
+    if size == 0 { return "The file is empty." }
+    let hash = file_hash(tmp)?
+    if relink && p.assets[i].hash != hash { return "Select the original file. The contents differ." }
+    let info = run("ffprobe", ["-v","error","-protocol_whitelist","file","-show_entries","stream=codec_type:format=duration","-of","default=nw=1",tmp.clone()])?
+    if !success(info) { return "Cannot open this media with ffprobe." }
+    let video = info.stdout.contains("codec_type=video")
+    let audio = info.stdout.contains("codec_type=audio")
+    if !video && !audio { return "Choose video, image or audio." }
+    let frames: u64 = 0
+    for line in info.stdout.split("\n") {
+        if line.starts_with("duration=") {
+            let seconds = std.num.parse_f64(line.split("=")[1]) ?? 0.0
+            if seconds > 0.0 && seconds < 864000.0 {
+                frames = (seconds*p.rate.to_f64()/p.denominator.to_f64()+0.5).to_u64()
+            }
+        }
+    }
+    let kind = if video { if frames == 0 { "image" } else { "video" } } else { "audio" }
+    let dest = "media/$hash.$ext"
+    std.sys.Fs.rename(tmp,dest)?
+    let a = Asset { id:id.clone(), path:dest, hash:hash, kind:kind, frames:frames, audio:audio }
+    if relink { p.assets[i] = move a } else { p.assets.push(move a) }
+    ""
+}
+
+pub fn revision(n: u64) -> Project needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read_text("history/$n.json")?
+    std.json.decode<Project>(data) ?? Project { id:"" }
+}
+
+pub fn save(p: Project) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.json.encode(p.clone())
+    std.sys.Fs.write_durable("history/${p.revision}.json",data,.Stable)?
+    std.sys.Fs.write_durable("project.json",data,.Stable)?
+}
+
+// This recovery path repairs a missing or unreadable head. Ordinary rollbacks
+// must append a new revision through undo so pinned references keep working.
+pub fn recover(a: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if a.len() != 2 || number(a[1]) == std.u64.MAX { return error("Specify a saved revision number.") }
+    let lock = std.sys.Fs.lock_path("project.json")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let head = current() ?? Project { id:"" }
+    if valid(head.id) { return error("Project is readable. Use undo instead.") }
+    let n = number(a[1])
+    let previous = revision(n)?
+    if !valid(previous.id) || previous.version != 1 || previous.revision != n { return error("Invalid snapshot.") }
+    if std.sys.Fs.exists("history/${n+1}.json")? { return error("Use the latest saved revision.") }
+    if std.sys.Fs.exists("project.json")? {
+        let old = std.sys.Fs.read("project.json")?
+        let checksum = std.enc.hex_32(std.hash.blake3(old))
+        std.sys.Fs.write_atomic("history/unreadable-$checksum",old)?
+    }
+    std.sys.Fs.write_durable("project.json",std.json.encode(previous),.Stable)?
+    summary(previous)
+}

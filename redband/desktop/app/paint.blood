@@ -1,0 +1,98 @@
+namespace desk
+
+priv const BG: u64 = 0x08090a
+priv const FACE: u64 = 0x0e0f11
+priv const PANEL: u64 = 0x151619
+priv const HOVER: u64 = 0x222329
+priv const EDGE: u64 = 0x303137
+priv const FG: u64 = 0xf3f4f5
+priv const SOFT: u64 = 0xc3c6cc
+priv const QUIET: u64 = 0x92969f
+priv const ACCENT: u64 = 0xa3abff
+priv const PEACH: u64 = 0xefb36c
+priv const BLUE: u64 = 0x82c1ee
+priv const PINK: u64 = 0xef7d9b
+priv const GREEN: u64 = 0x5fcf98
+
+priv fn ink(c: u64, rgb: u64) needs { Native } {
+    Native.color(c, (rgb/65536).to_f64()/255.0, (rgb/256%256).to_f64()/255.0, (rgb%256).to_f64()/255.0, 1.0)
+}
+
+priv fn box(c: u64, x: i64, y: i64, w: i64, h: i64, rgb: u64, rad: i64 = 0) needs { Native } {
+    if w < 1 || h < 1 { return }
+    ink(c,rgb)
+    if rad == 0 || rad*2 > w || rad*2 > h {
+        Native.rect(c,x.to_f64(),y.to_f64(),w.to_f64(),h.to_f64())
+    } else {
+        let r = rad.to_f64()
+        let q = 1.5707963267948966
+        Native.arc(c,(x+w-rad).to_f64(),(y+rad).to_f64(),r,-q,0.0)
+        Native.arc(c,(x+w-rad).to_f64(),(y+h-rad).to_f64(),r,0.0,q)
+        Native.arc(c,(x+rad).to_f64(),(y+h-rad).to_f64(),r,q,2.0*q)
+        Native.arc(c,(x+rad).to_f64(),(y+rad).to_f64(),r,2.0*q,3.0*q)
+    }
+    Native.fill(c)
+}
+
+priv fn label(c: u64, x: i64, y: i64, width: i64, text: str, rgb: u64 = SOFT, size: i64 = 13, bold: bool = false) needs { Native } {
+    if width <= 0 || text.is_empty() { return }
+    provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(text) ?? { return }
+        let layout = Native.layout(c)
+        defer Native.unref(layout)
+        let font = if bold { Native.font(c"Sans Semi-Bold") } else { Native.font(c"Sans") }
+        defer Native.free_font(font)
+        Native.font_size(font,size.to_f64()*1024.0)
+        Native.set_font(layout,font)
+        Native.single(layout,1)
+        Native.ellipsis(layout,3)
+        Native.constrain(layout,(width*1024).to_i32())
+        Native.content(layout,value,-1)
+        Native.start(c,x.to_f64(),y.to_f64())
+        ink(c,rgb)
+        Native.show(c,layout)
+        Native.fresh(c)
+    }
+}
+
+priv fn picture(c: u64, path: str, x: i64, y: i64, w: i64, h: i64) -> bool needs { Native } {
+    if path == "" || w <= 0 || h <= 0 { return false }
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) ?? { return false }
+        let img = Native.load(file)
+        defer Native.free_surface(img)
+        let iw = Native.width(img).to_f64()
+        let ih = Native.height(img).to_f64()
+        if iw < 1.0 || ih < 1.0 { return false }
+        let f = if w.to_f64()/iw > h.to_f64()/ih { h.to_f64()/ih } else { w.to_f64()/iw }
+        Native.save(c)
+        Native.translate(c,x.to_f64()+(w.to_f64()-iw*f)/2.0,y.to_f64()+(h.to_f64()-ih*f)/2.0)
+        Native.scale(c,f,f)
+        Native.source(c,img,0.0,0.0)
+        Native.paint(c)
+        Native.restore(c)
+        true
+    }
+}
+
+priv fn target(mut s: State, name: str, x: i64, y: i64, w: i64, h: i64) {
+    s.hits.push(Hit { name:name.clone(),x:x,y:y,w:w,h:h })
+}
+
+priv fn button(c: u64, mut s: State, name: str, x: i64, y: i64, w: i64, text: str, color: u64 = PANEL, h: i64 = 30) needs { Native } {
+    target(mut s,name,x,y,w,h)
+    if s.focus == name { box(c,x-2,y-2,w+4,h+4,ACCENT,8) }
+    let bright = color == FG || color == ACCENT
+    let bg = if s.hover == name { if bright { 0xffffff } else { EDGE } } else { color }
+    box(c,x,y,w,h,bg,6)
+    label(c,x+10,y+(h-16)/2,w-17,text,if bright { BG } else { FG },13,bright)
+}
+
+priv fn wire(c: u64, x: i64, y: i64, end_x: i64, end_y: i64, color: u64) needs { Native } {
+    let d = if end_x-x < 100 { 54 } else { (end_x-x)/2 }
+    ink(c,color)
+    Native.start(c,x.to_f64(),y.to_f64())
+    Native.curve(c,(x+d).to_f64(),y.to_f64(),(end_x-d).to_f64(),end_y.to_f64(),end_x.to_f64(),end_y.to_f64())
+    Native.weight(c,2.0)
+    Native.stroke(c)
+}

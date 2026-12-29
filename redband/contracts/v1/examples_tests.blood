@@ -1,0 +1,129 @@
+namespace hosted.v1
+
+// Keep literal JSON as independent wire examples. Exact round trips catch
+// dropped fields, changed operation tags and changes to the integer units.
+priv fn example(operation: str, result: str) fails { std.json.Bad } {
+    let request = "{\"version\":1,\"request_id\":\"r1\",\"project\":\"p7\",\"operation\":$operation}"
+    let response = "{\"version\":1,\"request_id\":\"r1\",\"result\":$result}"
+    let req = std.json.decode<Request>(request)?
+    let res = std.json.decode<Response>(response)?
+    assert std.json.encode(req) == request
+    assert std.json.encode(res) == response
+    assert req.matches(res)
+    assert req.matches(unavailable(req))
+    assert unavailable(req).result is .Error { code: .HostedUnavailable, retryable: false, .. }
+}
+
+test "identity and access" {
+    example(r#""session.resolve""#, r#"{"Session":{"account":"a1","tenant":"t2","membership":"m3"}}"#)?
+    example(r#"{"permission.check":{"resource":"a1","action":"read"}}"#, r#"{"Permission":{"allowed":false}}"#)?
+    example(r#"{"entitlement.get":{"feature":"publish"}}"#, r#"{"Entitlement":{"feature":"publish","granted":true}}"#)?
+}
+
+test "storage uses opaque handles and byte ranges" {
+    let file = r#"{"digest":"hash1","size":512,"media_type":"image/png"}"#
+    let artifact = "{\"Artifact\":{\"artifact\":\"a1\",\"file\":$file}}"
+    example(r#"{"artifact.resolve":{"artifact":"a1"}}"#, artifact)?
+    example("{\"upload.begin\":{\"key\":\"k1\",\"file\":$file}}",
+        r#"{"Upload":{"upload":"u1","next_offset":0}}"#)?
+    example(r#"{"upload.part":{"key":"k2","upload":"u1","offset":0,"size":512,"digest":"hash1"}}"#,
+        r#"{"Upload":{"upload":"u1","next_offset":512}}"#)?
+    example(r#"{"upload.commit":{"key":"k3","upload":"u1","digest":"hash1"}}"#, artifact)?
+    example(r#"{"artifact.read":{"artifact":"a1","offset":128,"size":32}}"#,
+        r#"{"Read":{"handle":"h1","offset":128,"size":32,"expires":1800000000}}"#)?
+}
+
+priv fn quote_fixture() -> str {
+    r#"{"id":"q1","catalog":"c2","fingerprint":"fp1","funding":"Prepaid","provider_cents":4,"markup_cents":1,"conversion":{"version":"v3","tokens":3,"cents":2,"rounding":"Up"},"ceiling":8,"expires":1800000000,"breakdown":"4 cents provider plus 1 cent markup"}"#
+}
+
+priv fn usage_fixture() -> str {
+    r#"{"id":"u1","job":"j1","quote":"q1","unit":"images","quantity":1,"debited":6,"released":2}"#
+}
+
+test "managed pricing and separate usage units" {
+    example(r#""catalog.get""#, r#"{"Catalog":{"version":"c2","models":[{"id":"m1"}]}}"#)?
+    example(r#"{"quote.create":{"key":"k4","model":"m1","inputs":[{"id":"a1"}],"fingerprint":"fp1","funding":"Prepaid"}}"#,
+        "{\"Quote\":{\"quote\":${quote_fixture()}}}")?
+    example(r#"{"quote.accept":{"key":"k5","quote":"q1","fingerprint":"fp1","max_tokens":8}}"#,
+        r#"{"Acceptance":{"acceptance":"ac1","quote":"q1"}}"#)?
+    example(r#""balance.get""#, r#"{"Balance":{"available":30,"reserved":8}}"#)?
+    example(r#"{"hold.create":{"key":"k6","acceptance":"ac1"}}"#,
+        r#"{"Hold":{"hold":"h1","state":"Reserved","reserved":8}}"#)?
+    example(r#"{"hold.settle":{"key":"k7","hold":"h1","usage":"u1"}}"#,
+        r#"{"Hold":{"hold":"h1","state":"Settled","reserved":0}}"#)?
+    example(r#"{"hold.release":{"key":"k8","hold":"h2"}}"#,
+        r#"{"Hold":{"hold":"h2","state":"Released","reserved":0}}"#)?
+    example(r#"{"usage.list":{"cursor":7}}"#,
+        "{\"Usage\":{\"entries\":[${usage_fixture()}],\"cursor\":8}}")?
+}
+
+test "commerce keeps subscriptions separate and records the quoted conversion" {
+    example(r#"{"purchase.start":{"key":"k9","offer":"bundle1"}}"#,
+        r#"{"Purchase":{"purchase":"p1","offer":"bundle1","tokens":30,"price":20}}"#)?
+    example(r#""subscription.get""#,
+        r#"{"Subscription":{"subscription":"s1","plan":"basic","expires":1800000000}}"#)?
+    example(r#"{"subscription.change":{"key":"k10","plan":"plus"}}"#,
+        r#"{"Subscription":{"subscription":"s1","plan":"plus","expires":1800000000}}"#)?
+    example(r#"{"receipt.get":{"receipt":"r1"}}"#,
+        "{\"Receipt\":{\"receipt\":\"r1\",\"charge\":{\"Generation\":{\"quote\":${quote_fixture()},\"usage\":${usage_fixture()}}}}}")?
+    example(r#"{"receipt.get":{"receipt":"r2"}}"#,
+        r#"{"Receipt":{"receipt":"r2","charge":{"Purchase":{"purchase":"p1","cents":20,"credited":30,"conversion":{"version":"v3","tokens":3,"cents":2,"rounding":"Up"}}}}}"#)?
+    example(r#"{"receipt.get":{"receipt":"r3"}}"#,
+        r#"{"Receipt":{"receipt":"r3","charge":{"Subscription":{"subscription":"s1","plan":"plus","cents":100}}}}"#)?
+}
+
+test "jobs use scoped inputs and resumable events" {
+    example(r#"{"job.submit":{"key":"k11","revision":"v18","hold":"h1","fingerprint":"fp1","inputs":[{"id":"a1"}]}}"#,
+        r#"{"Job":{"job":"j1","state":"Accepted","outputs":[]}}"#)?
+    example(r#"{"job.get":{"job":"j1"}}"#,
+        r#"{"Job":{"job":"j1","state":"Succeeded","outputs":[{"id":"a2"}]}}"#)?
+    example(r#"{"job.cancel":{"key":"k12","job":"j2"}}"#,
+        r#"{"Job":{"job":"j2","state":"PendingReconciliation","outputs":[]}}"#)?
+    example(r#"{"job.reconcile":{"key":"k13","job":"j2"}}"#,
+        r#"{"Job":{"job":"j2","state":"Canceled","outputs":[]}}"#)?
+    example(r#"{"events.watch":{"after":41}}"#,
+        r#"{"Events":{"events":[{"cursor":42,"job":"j1","state":"Succeeded"}],"cursor":42}}"#)?
+    example(r#"{"events.watch":{"after":0}}"#,
+        r#"{"Error":{"code":"CursorExpired","retryable":false,"resources":[{"id":"snapshot42"}]}}"#)?
+}
+
+test "preview grants bind viewer, rendition and revision" {
+    let preview = r#"{"Preview":{"grant":"g1","revision":"v18","rendition":"proxy1","viewer":"u2","expires":1800000000,"revoked":false}}"#
+    example(r#"{"preview.create":{"key":"k14","revision":"v18","rendition":"proxy1","viewer":"u2","expires":1800000000}}"#, preview)?
+    example(r#"{"preview.get":{"grant":"g1"}}"#, preview)?
+    example(r#"{"preview.revoke":{"key":"k15","grant":"g1"}}"#,
+        r#"{"Preview":{"grant":"g1","revision":"v18","rendition":"proxy1","viewer":"u2","expires":1800000000,"revoked":true}}"#)?
+}
+
+test "publishing binds confirmation to one exact export and destination" {
+    let target = r#"{"destination":"d1","export_id":"exp1","revision":"v18","visibility":"Private"}"#
+    example(r#""destination.list""#, r#"{"Destinations":{"destinations":[{"id":"d1"}]}}"#)?
+    example("{\"publish.prepare\":{\"key\":\"k16\",\"target\":$target}}",
+        "{\"Delivery\":{\"delivery\":\"dl1\",\"target\":$target,\"state\":\"AwaitingConfirmation\"}}")?
+    example("{\"publish.confirm\":{\"key\":\"k17\",\"delivery\":\"dl1\",\"target\":$target,\"confirmation\":\"ok1\"}}",
+        "{\"Delivery\":{\"delivery\":\"dl1\",\"target\":$target,\"state\":\"Confirmed\"}}")?
+    example(r#"{"publish.status":{"delivery":"dl1"}}"#,
+        "{\"Delivery\":{\"delivery\":\"dl1\",\"target\":$target,\"state\":\"Published\"}}")?
+}
+
+priv fn accepts(data: str) -> bool {
+    let _ = std.json.decode<Request>(data) ?? { return false }
+    true
+}
+
+test "reject mismatched replies" {
+    let req = std.json.decode<Request>(r#"{"version":1,"request_id":"r1","project":"p7","operation":"balance.get"}"#)?
+    let other = std.json.decode<Response>(r#"{"version":1,"request_id":"r2","result":{"Balance":{"available":5,"reserved":0}}}"#)?
+    let wrong = std.json.decode<Response>(r#"{"version":1,"request_id":"r1","result":{"Permission":{"allowed":true}}}"#)?
+    assert !req.matches(other)
+    assert !req.matches(wrong)
+}
+
+test "reject unsupported versions, paths, missing keys and fractional tokens" {
+    assert !accepts(r#"{"version":2,"request_id":"r","project":"p","operation":"catalog.get"}"#)
+    assert !accepts(r#"{"version":1,"request_id":"r","project":"p","operation":{"artifact.resolve":{"artifact":"/home/me/private"}}}"#)
+    assert !accepts(r#"{"version":1,"request_id":"r","project":"p","operation":{"job.submit":{"key":"k","revision":"v1","hold":"h1","fingerprint":"f1","inputs":[{"id":"../file"}]}}}"#)
+    assert !accepts(r#"{"version":1,"request_id":"r","project":"p","operation":{"job.cancel":{"job":"j1"}}}"#)
+    assert !accepts(r#"{"version":1,"request_id":"r","project":"p","operation":{"quote.accept":{"key":"k","quote":"q","fingerprint":"fp","max_tokens":1.5}}}"#)
+}

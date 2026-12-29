@@ -1,0 +1,248 @@
+namespace desk
+
+priv fn go(mut s: State, name: str) {
+    if valid_screen(name) {
+        s.view.screen = name.clone()
+        s.scroll = 0
+        s.focus = ""
+        s.wire = ""
+        s.status = ""
+    }
+}
+
+priv fn modal(mut s: State, name: str, input: str) {
+    s.modal = name.clone()
+    s.input = input.clone()
+    s.cursor = input.len()
+    s.all = false
+    s.focus = ""
+    s.status = ""
+    s.scroll = 0
+}
+
+priv fn add_node(mut s: State, kind: str, value: str) needs { std.sys.Process } {
+    let id = "n${s.p.revision+1}"
+    let x = (278-s.pan_x)*100/s.view.zoom.to_i64() + (s.p.nodes.len()%3).to_i64()*262
+    let y = (134-s.pan_y)*100/s.view.zoom.to_i64() + (s.p.nodes.len()/3%3).to_i64()*193
+    if apply(mut s,["node.create",id.clone(),kind.clone(),value.clone(),"$x","$y"]) {
+        go(mut s,"Canvas")
+        s.view.selected = move id
+    }
+}
+
+priv fn add_clip(mut s: State, asset: str) needs { std.sys.Process } {
+    let id = "c${s.p.revision+1}"
+    let frames = s.p.rate*4/s.p.denominator
+    for a in s.p.assets {
+        if a.id == asset && a.frames != 0 { frames = a.frames }
+    }
+    let frame = s.view.frame
+    let track = s.track
+    if apply(mut s,["clip.add",id.clone(),asset.clone(),"$track","$frame","$frames"]) {
+        s.view.selected = move id
+        seek(mut s,frame+frames)
+    }
+}
+
+priv fn ingest(mut s: State, path: str) needs { std.sys.Process } {
+    if path == "" { return }
+    let id = "media${s.p.revision+1}"
+    if apply(mut s,["asset.ingest",id.clone(),path.clone()]) {
+        s.scroll = 0
+        if s.view.screen == "Canvas" && !s.p.assets.is_empty() && s.p.assets[s.p.assets.len()-1].kind == "image" {
+            add_node(mut s,"reference",id)
+        } else { s.status = "Imported $id" }
+    }
+}
+
+priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.Env } {
+    let name = s.modal.clone()
+    let value = s.input.trim()
+    let id = s.view.selected.clone()
+    let i = clip(s)
+    modal(mut s,"","")
+    match name {
+        "New project" => { let _ = apply(mut s,["project.create",value.clone()]) }
+        "Prompt" | "Image" | "Google" | "Video" => add_node(mut s,name.lower(),value)
+        "Edit" => { let _ = apply(mut s,["node.set",id.clone(),value.clone()]) }
+        "Pin to clip" => { let _ = apply(mut s,["node.pin",id.clone(),value.clone()]) }
+        "Group" => {
+            let op = if s.view.screen == "Video" { "clip.group" } else { "node.group" }
+            let _ = apply(mut s,[op,id.clone(),value.clone()])
+        }
+        "Export" => { schedule(mut s,["export",value.clone()]) }
+        "Title" => {
+            let title = "title${s.p.revision+1}"
+            if apply(mut s,["asset.title",title.clone(),value.clone()]) { add_clip(mut s,title) }
+        }
+        "Confirm" => {
+            let key = s.quote.clone()
+            let amount = s.cents
+            if s.pretend && key != "" && apply(mut s,["node.confirm",key.clone(),"$amount"]) {
+                s.status = "Confirmed offline. Poll to update a pending job."
+            }
+        }
+        "Search" => {
+            for action in ["Home","Video","Library","Canvas","Settings","Preview","Import","undo","redo","Export","Title","Prompt"] {
+                if action.lower() == value.lower() {
+                    if valid_screen(action) { go(mut s,action) } else { activate(mut s,action) }
+                    return
+                }
+            }
+            for node in s.p.nodes {
+                if node.id == value {
+                    s.pan_x = (s.w+232)/2 - (node.x%10000000+114)*s.view.zoom.to_i64()/100
+                    s.pan_y = s.h/2 - (node.y%10000000+75)*s.view.zoom.to_i64()/100
+                    s.view.selected = value.clone()
+                    break
+                }
+            }
+            if value == s.view.selected && value != "" { go(mut s,"Canvas") } else { s.status = "No matching command or node." }
+        }
+        _ if i < s.p.clips.len() => {
+            let item = s.p.clips[i].clone()
+            let fields = value.split_whitespace()
+            if name == "Volume" {
+                let _ = apply(mut s,["clip.audio",id.clone(),value.clone(),"${item.fade_in}","${item.fade_out}"])
+            } else if fields.len() != 2 { s.status = "Enter two numbers separated by a space." }
+            else if name.starts_with("Fades") {
+                let _ = apply(mut s,["clip.audio",id.clone(),"${item.gain}",fields[0].clone(),fields[1].clone()])
+            } else {
+                let op = if name.starts_with("Trim") { "clip.trim" } else { "clip.move" }
+                let _ = apply(mut s,[op,id.clone(),fields[0].clone(),fields[1].clone()])
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn zoom(mut s: State, step: i64, x: i64, y: i64) {
+    let old = s.view.zoom.to_i64()
+    let next = if step == 0 { 100 } else { old+step }
+    if next < 25 || next > 200 { return }
+    s.pan_x = x - (x-s.pan_x)*next/old
+    s.pan_y = y - (y-s.pan_y)*next/old
+    s.view.zoom = next.to_u64()
+}
+
+priv fn activate(mut s: State, name: str) needs { std.sys.Process, Native, Picker, std.sys.Env } {
+    let parts = name.split(" ")
+    let verb = parts[0]
+    let arg = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let id = s.view.selected.clone()
+    let rev = s.p.revision
+    let frame = s.view.frame
+    let index = selected(s)
+    let i = clip(s)
+    if s.modal != "" {
+        if name == "Cancel" && s.modal != "New project" {
+            if s.modal == "Confirm" {
+                let quote = s.quote.clone()
+                let _ = apply(mut s,["node.deny",quote])
+            }
+            modal(mut s,"","")
+        } else if name == "Apply" { submit(mut s) }
+        else if verb == "take" {
+            modal(mut s,"","")
+            let _ = apply(mut s,["node.select",id.clone(),arg.clone()])
+        }
+        return
+    }
+    match verb {
+        "go" | "open" => go(mut s,arg)
+        "Import" => ingest(mut s,pick())
+        "undo" | "redo" => { let _ = apply(mut s,[verb.clone()]) }
+        "Search" | "Title" | "Prompt" => modal(mut s,verb,"")
+        "Export" => modal(mut s,"Export","edit-r$rev")
+        "node" | "clip" | "end" => {
+            s.view.selected = arg.clone()
+            if verb != "node" {
+                let j = clip(s)
+                if j < s.p.clips.len() { s.track = s.p.clips[j].track }
+            }
+        }
+        "out" => { s.wire = arg.clone() }
+        "in" => {
+            if s.wire != "" {
+                let source = s.wire.clone()
+                s.wire = ""
+                let op = "node.connect"
+                for node in s.p.nodes {
+                    if node.id == arg && node.inputs.contains(source) { op = "node.disconnect" }
+                }
+                let _ = apply(mut s,[op,source,arg.clone()])
+            } else { s.status = "Select an output port first." }
+        }
+        "asset" => {
+            if s.view.screen == "Video" { add_clip(mut s,arg) }
+            else {
+                let image = false
+                for a in s.p.assets { if a.id == arg { image = a.kind == "image" } }
+                if image { add_node(mut s,"reference",arg) }
+                else { go(mut s,"Video")
+                    s.status = "Select $arg in Media to add it at the playhead." }
+            }
+        }
+        "track" => { s.track = std.num.parse_u64(arg) ?? 0 }
+        "tool" => {
+            match arg {
+                "Image" | "Video" | "Google" | "Prompt" => modal(mut s,arg,"")
+                _ if index == s.p.nodes.len() => { s.status = "Select a node first." }
+                "Pin" => modal(mut s,"Pin to clip","")
+                "Run" | "Fresh" => {
+                    if !s.pretend { s.status = "Use the engine to review personal-key generation. The desktop currently supports offline runs." }
+                    else if arg == "Fresh" { let _ = apply(mut s,["node.quote",id.clone(),"new"]) }
+                    else { let _ = apply(mut s,["node.quote",id.clone()]) }
+                }
+                "Takes" => modal(mut s,"Takes","")
+                _ => {
+                    let current = if arg == "Group" { s.p.nodes[index].group.clone() } else { s.p.nodes[index].text.clone() }
+                    modal(mut s,arg,current)
+                }
+            }
+        }
+        "Poll" => {
+            let quote = s.quote.clone()
+            let _ = apply(mut s,["node.poll",quote])
+        }
+        "more" | "less" | "reset" => {
+            let center = (s.w+232)/2
+            let middle = s.h/2
+            zoom(mut s,if verb == "more" { 10 } else if verb == "less" { -10 } else { 0 },center,middle)
+        }
+        "prev" => { if frame > 0 { seek(mut s,frame-1) } }
+        "next" => seek(mut s,frame+1)
+        "Earlier" => seek(mut s,if frame > 100 { frame-100 } else { 0 })
+        "Later" => seek(mut s,frame+100)
+        "Zoom" => {
+            if arg == "+" && s.scale < 64 { s.scale *= 2 }
+            if arg == "−" && s.scale > 1 { s.scale /= 2 }
+            seek(mut s,frame)
+        }
+        "Preview" => { schedule(mut s,["render","$frame","all"]) }
+        "Play" => {
+            let player = std.os.env("REDBAND_PLAYER") ?? ""
+            if player == "" { s.status = "Set REDBAND_PLAYER to the native player path." }
+            else if s.movie == "" { s.status = "Export the timeline before playing it." }
+            else {
+                schedule(mut s,["play",player])
+            }
+        }
+        "Split" | "Ripple" | "Snap" | "Remove" | "Move" | "Trim" | "Volume" | "Fades" | "Group" => {
+            if i == s.p.clips.len() { s.status = "Select a clip first."
+                return }
+            let item = s.p.clips[i].clone()
+            match verb {
+                "Split" => { let _ = apply(mut s,["clip.split",id.clone(),"$frame","c${rev+1}"]) }
+                "Snap" => { let _ = apply(mut s,["clip.snap",id.clone(),"$frame","8"]) }
+                "Remove" | "Ripple" => { let _ = apply(mut s,["clip.${verb.lower()}",id.clone()]) }
+                "Move" => modal(mut s,"Move · track and start","${item.track} ${item.at}")
+                "Trim" => modal(mut s,"Trim · offset and duration","${item.offset} ${item.duration}")
+                "Volume" => modal(mut s,"Volume","${item.gain}")
+                "Group" => modal(mut s,"Group",item.group)
+                _ => modal(mut s,"Fades · in and out in frames","${item.fade_in} ${item.fade_out}")
+            }
+        }
+        _ => ()
+    }
+}

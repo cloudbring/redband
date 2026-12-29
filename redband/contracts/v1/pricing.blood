@@ -1,0 +1,55 @@
+namespace hosted.v1
+
+// Distinct integer units within the exactly representable JSON range.
+pub type Cents = u64 where self <= 9007199254740991
+pub type Tokens = u64 where self <= 9007199254740991
+pub type ProviderUnits = u64 where self <= 9007199254740991
+
+@derive(Copy, std.Json)
+pub enum Funding { Prepaid }
+
+@derive(Copy, std.Json)
+pub enum Rounding { Up, Down, NearestEven }
+
+@derive(std.Json)
+pub struct Conversion {
+    version: Id
+    tokens: Tokens
+    cents: Cents
+    rounding: Rounding
+}
+
+@derive(std.Json)
+pub struct ManagedQuote {
+    id: Id
+    catalog: Id
+    fingerprint: Id
+    funding: Funding
+    provider_cents: Cents
+    markup_cents: Cents
+    conversion: Conversion
+    ceiling: Tokens
+    expires: u64
+    breakdown: str
+}
+
+@derive(Copy, std.Json)
+pub enum HoldState { Reserved, PendingReconciliation, Settled, Released }
+
+@derive(std.Json)
+pub struct Usage {
+    id: Id
+    job: Id
+    quote: Id
+    unit: Id
+    quantity: ProviderUnits
+    debited: Tokens
+    released: Tokens
+}
+
+@derive(std.Json)
+pub enum Charge {
+    Generation { quote: ManagedQuote, usage: Usage }
+    Purchase { purchase: Id, cents: Cents, credited: Tokens, conversion: Conversion }
+    Subscription { subscription: Id, plan: Id, cents: Cents }
+}

@@ -1,0 +1,19 @@
+namespace desk
+
+priv extern service Picker {
+    fn cls(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn get(obj: u64, selector: u64) -> u64 = "objc_msgSend"
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(token: u64) = "objc_autoreleasePoolPop"
+}
+
+priv fn pick() -> str needs { Picker, Native } {
+    let token = Picker.pool()
+    defer Picker.pop(token)
+    let panel = Picker.get(Picker.cls(c"NSOpenPanel"),Picker.sel(c"openPanel"))
+    if Picker.get(panel,Picker.sel(c"runModal")) != 1 { return "" }
+    let url = Picker.get(panel,Picker.sel(c"URL"))
+    let path = Picker.get(url,Picker.sel(c"path"))
+    filename(Picker.get(path,Picker.sel(c"UTF8String")))
+}

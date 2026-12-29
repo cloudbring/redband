@@ -1,0 +1,21 @@
+namespace desk
+
+priv extern service Picker {
+    fn init(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    fn chooser(title: std.ffi.CStr, parent: u64, action: i32, accept: u64, cancel: u64) -> u64 = "gtk_file_chooser_native_new"
+    fn run(dialog: u64) -> i32 = "gtk_native_dialog_run"
+    fn selected(dialog: u64) -> u64 = "gtk_file_chooser_get_filename"
+    fn free(p: u64) = "g_free"
+}
+
+priv fn pick() -> str needs { Picker, Native } {
+    if Picker.init(0, 0) == 0 { return "" }
+    let d = Picker.chooser(c"Import media", 0, 0, 0, 0)
+    if d == 0 { return "" }
+    defer Native.unref(d)
+    if Picker.run(d) != -3 { return "" }
+    let name = Picker.selected(d)
+    if name == 0 { return "" }
+    defer Picker.free(name)
+    filename(name)
+}

@@ -1,0 +1,141 @@
+namespace player
+
+priv const DEPTH: u64 = 8
+priv const PIXELS: u64 = 320 * 180 * 4
+
+@derive(Copy)
+priv struct Media {
+    frames: u64, rate: u64, den: u64, audio: bool = true
+}
+
+// Use absolute boundaries so fractional sample counts don't compound.
+priv fn samples(m: Media, frame: u64) -> u64 {
+    frame * m.den * 48000 / m.rate
+}
+
+// Invert floor(frame * samples_per_frame), including the first sample
+// of frames which don't begin at an integral sample time.
+priv fn at_sample(m: Media, played: u64) -> u64 {
+    ((played + 1) * m.rate - 1) / (m.den * 48000)
+}
+
+priv fn number(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn metadata(csv: str) -> Option<Media> {
+    let audio = false
+    let video: Option<Media> = .None
+    for line in csv.lines() {
+        let fields = line.split(",")
+        if fields.len() < 5 { continue }
+        if fields[0] == "audio" && !audio {
+            if fields[3] != "0.000000" { return .None }
+            audio = true
+        }
+        if fields[0] != "video" || video.is_some() { continue }
+        if fields[1] != fields[2] || fields[3] != "0.000000" { return .None }
+        let fps = fields[2].split("/")
+        if fps.len() != 2 { return .None }
+        let rate = number(fps[0])
+        let den = number(fps[1])
+        let frames = number(fields[4])
+        if den == 0 || den > 10000 || rate < den || rate > 120 * den ||
+            frames == 0 || frames > 100000000 { return .None }
+        video = .Some(Media { frames, rate, den })
+    }
+    let .Some(m) = video else { return .None }
+    .Some(Media { frames: m.frames, rate: m.rate, den: m.den, audio })
+}
+
+priv fn probe(path: str) -> Option<Media> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind != .File { return .None }
+    let cmd = std.sys.command("ffprobe")
+    cmd.timeout_ns = 5000000000
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+        "-show_entries", "stream=codec_type,nb_frames,r_frame_rate,avg_frame_rate,start_time", "-of", "csv=p=0", "file:$path"]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    metadata(result.stdout)
+}
+
+priv fn decoder(path: str, m: Media, start: u64, video: bool) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    // Round down. A timestamp just after a video boundary can skip that frame.
+    let us = start * m.den * 1000000 / m.rate
+    cmd.args = ["-nostdin", "-v", "error", "-xerror", "-filter_threads", "1",
+        "-ss", "${us}us", "-protocol_whitelist", "file", "-f", "mov", "-threads", "2",
+        "-i", "file:$path", "-threads", "1"]
+    if !video && !m.audio {
+        // A silent video proxy still needs a clock. Bound this pipe exactly as
+        // for decoded PCM and stop its producer with the segment.
+        cmd.args = ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "anullsrc=r=48000:cl=stereo", "-threads", "1", "-f", "s16le", "pipe:1"]
+    } else if video {
+        for arg in ["-map", "0:v:0", "-vf", "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
+            "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"] { cmd.args.push(arg.clone()) }
+    } else {
+        for arg in ["-map", "0:a:0", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1"] { cmd.args.push(arg.clone()) }
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Inherit
+    std.sys.spawn_io(cmd, opts)?
+}
+
+// Keep at most two windows plus one stdlib pipe read. Retire the consumed
+// prefix once per window, without ever shifting the entire queue per frame.
+priv struct Buffer {
+    data: std.bytes.Bytes
+    at: u64 = 0
+}
+
+priv fn fill(mut child: std.sys.IoChild, mut b: Buffer, bytes: u64, window: u64)
+    -> bool fails { std.sys.IoError } {
+    if b.at >= window {
+        let next = std.bytes.Bytes.with_capacity(2 * window + 4096)
+        next.push_bytes(b.data.view_of()[b.at..])
+        b.data = move next
+        b.at = 0
+    }
+    // Yield between batches even if the child keeps the pipe continuously ready.
+    for _ in 0..64 {
+        if b.data.len() - b.at >= bytes { return true }
+        let n = try { child.read_stdout_within(mut b.data, 500000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return true,
+            _ => ?
+        }
+        if n == 0 { return false }
+    }
+    true
+}
+
+test "CFR proxy metadata rejects bad bounds, inconsistent rates, edits and missing video" {
+    assert(metadata("video,24/1,24/1,0.000000,14400\naudio,0/0,0/0,0.000000,28126\n").is_some())
+    let .Some(silent) = metadata("video,30000/1001,30000/1001,0.000000,17983") else { return assert(false) }
+    assert(!silent.audio && silent.den == 1001 && silent.rate == 30000 && silent.frames == 17983)
+    assert(metadata("video,24/1,23/1,0.000000,100").is_none())
+    assert(metadata("video,24/1,24/1,1.000000,100").is_none())
+    assert(metadata("video,24/1,24/1,0.000000,100\naudio,0/0,0/0,0.500000,1").is_none())
+    assert(metadata("video,1/0,1/0,0.000000,100").is_none())
+    assert(metadata("video,24/1,24/1,0.000000,N/A").is_none())
+    assert(metadata("video,24/1,24/1,0.000000,100000001").is_none())
+    assert(metadata("audio,0/0,0/0,0.000000,236").is_none())
+}
+
+test "integer clock boundaries invert for every frame through ten minutes" {
+    for rate in [24000u64, 30000u64, 60000u64] {
+        let m = Media { frames: 36000, rate, den: 1001 }
+        for f in 0..m.frames {
+            assert(at_sample(m, samples(m, f)) == f)
+            assert(at_sample(m, samples(m, f + 1) - 1) == f)
+        }
+        assert(samples(m, 36000) == 36000 * 1001 * 48000 / rate)
+    }
+    let m = Media { frames: 14400, rate: 24, den: 1 }
+    assert(samples(m, 14400) == 28800000)
+    assert(at_sample(m, 28799999) == 14399)
+    assert(at_sample(m, 28800000) == 14400)
+    assert(samples(m, DEPTH) * 4 == 64000)
+}

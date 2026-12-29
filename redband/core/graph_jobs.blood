@@ -1,0 +1,207 @@
+namespace rb
+
+@derive(std.Json)
+priv struct Run {
+    quote: Plan
+    state: str = "quoted"
+    done: u64 = 0
+    reserved: u64 = 0
+    settled: u64 = 0
+    estimated_steps: u64 = 0
+    task: str = ""
+    events: Vec<str> = []
+}
+
+priv fn checkpoint(mut job: Run, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    job.state = state.clone()
+    job.events.push("${job.done}:$state")
+    std.sys.Fs.write_durable("jobs/${job.quote.id}.json",std.json.encode(job),.Stable)?
+}
+
+priv fn stage(s: Step) -> str {
+    let ext = if s.provider == "kling" { "mp4" } else { "png" }
+    "jobs/${s.take}.$ext"
+}
+
+// Recover durable results even when the process stopped after publishing a
+// provider receipt and before the project writer committed a revision.
+priv fn attach(mut p: Project, job: Run) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let changed = false
+    for i in 0..job.done {
+        let s = job.quote.steps[i]
+        if !valid(s.take) { return "Invalid take." }
+        let j = graph_index(p,s.node)
+        let known = asset_index(p,s.take) < p.assets.len()
+        if !known {
+            if !s.take.starts_with("take-") { return "Invalid take identity." }
+            let msg = ingest(mut p,s.take,stage(s),false)?
+            if msg != "" { return msg }
+            changed = true
+        }
+        if j >= p.nodes.len() { continue }
+        if !p.nodes[j].takes.contains(s.take) {
+            p.nodes[j].takes.push(s.take.clone())
+            changed = true
+        }
+        if (p.revision == job.quote.revision || p.nodes[j].selected == "") && p.nodes[j].selected != s.take {
+            p.nodes[j].selected = s.take.clone()
+            changed = true
+        }
+    }
+    if changed { "" } else { std.json.encode(job) }
+}
+
+priv fn step_ready(p: Project, s: Step) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for r in s.inputs {
+        let i = asset_index(p,r.asset)
+        if !ready_asset(p,r.asset)? { return false }
+        if p.assets[i].hash != r.hash && (std.sys.Fs.read_text("jobs/${r.asset}.take") ?? "") != r.hash { return false }
+    }
+    true
+}
+
+priv fn advance(mut p: Project, mut job: Run, confirmed: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let result = attach(mut p,job)?
+    if result != "" && !result.starts_with("{") { return result }
+    let dirty = result == ""
+    while job.done < job.quote.steps.len() {
+        let step = job.quote.steps[job.done].clone()
+        if !step.cached {
+            let polling = job.state == "pending"
+            if job.quote.transport == "personal" && !confirmed && !polling {
+                return "A new submission requires a fresh quote. Check the previous run first."
+            }
+            if !valid(step.take) || job.reserved < step.max_cents { return "Invalid reservation." }
+            if !polling && job.settled + job.reserved > job.quote.max_cents {
+                job.reserved = 0
+                checkpoint(mut job,"over-estimate")?
+                return if dirty { "" } else { std.json.encode(job) }
+            }
+            if !polling && (job.quote.revision != p.revision || !step_ready(p,step)?) {
+                job.reserved = 0
+                checkpoint(mut job,"stale")?
+                return if dirty { "" } else { "The inputs changed. Get a new quote." }
+            }
+            if job.quote.transport != provider_mode() || !broker_ready(job.quote.transport,step.provider) {
+                return "Check the provider settings before resuming."
+            }
+            // Never submit twice. An interrupted POST remains in check-run.
+            if !polling { checkpoint(mut job,"check-run")? }
+            let billed: u64 = 0
+            let state = dispatch_provider(p,step,mut job.task,polling,mut billed) ?? "check-run"
+            if state == "pending" && !polling && job.quote.transport == "personal" {
+                let ep = endpoint() ?? { return "Cannot save a private job receipt. Check the provider before continuing." }
+                std.sys.Fs.write_durable("${ep.dir}/pending-${job.quote.id}",digest(job.task),.Stable)?
+            }
+            if state != "ready" {
+                if state == "failed" { job.reserved = 0 }
+                checkpoint(mut job,state)?
+                return if dirty { "" } else { std.json.encode(job) }
+            }
+            let msg = ingest(mut p,step.take,stage(step),false)?
+            if msg != "" { return msg }
+            let kind = p.assets[p.assets.len()-1].kind
+            if (step.provider == "kling" && kind != "video") || (step.provider != "kling" && kind != "image") {
+                return "The provider sent the wrong media type."
+            }
+            std.sys.Fs.write_atomic("jobs/${step.take}.take",step.fingerprint)?
+            std.sys.Fs.write_atomic("jobs/${step.take}.step",std.json.encode(step))?
+            if billed == 0 {
+                billed = step.max_cents
+                job.estimated_steps += 1
+            }
+            job.settled += billed
+            job.reserved -= step.max_cents
+            job.task = ""
+            dirty = true
+        }
+        job.done += 1
+        checkpoint(mut job,"accepted")?
+        let saved = attach(mut p,job)?
+        if saved == "" { dirty = true }
+        else if !saved.starts_with("{") { return saved }
+    }
+    checkpoint(mut job,"complete")?
+    if dirty { "" } else { std.json.encode(job) }
+}
+
+pub fn graph(mut p: Project, a: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
+    if a.len() < 2 || !valid(a[1]) { return "Check the node or job ID." }
+    let op = a[0]
+    if op == "node.quote" && (a.len() == 2 || (a.len() == 3 && a[2] == "new")) {
+        let bytes = std.sys.Random.bytes(16) ?? { return "Cannot generate an intent ID." }
+        let intent = std.enc.base64_str(bytes,.UrlNoPad)
+        let q = plan(p,a[1],a.len() == 3,intent,std.sys.Clock.wall().ns+300000000000)?
+        if q.error != "" { return q.error.clone() }
+        std.sys.Fs.make_dir_all("jobs")?
+        if q.transport == "personal" && q.max_cents > 0 {
+            let ep = endpoint()?
+            std.sys.Fs.write_durable("${ep.dir}/quote-${q.id}",q.id,.Stable)?
+        }
+        let job = Run {quote:q.clone()}
+        checkpoint(mut job,"quoted")?
+        return std.json.encode(q)
+    }
+    if op != "node.status" && op != "node.confirm" && op != "node.deny" && op != "node.cancel" && op != "node.poll" {
+        return graph_edit(mut p,a)
+    }
+    let data = std.sys.Fs.read_text("jobs/${a[1]}.json") ?? { return "Unknown job." }
+    let job = std.json.decode<Run>(data) ?? { return "Unreadable job." }
+    let q = job.quote.clone()
+    if q.project != p.id || q.id != a[1] || job.done > q.steps.len() { return "Invalid job." }
+    q.id = ""
+    if digest(std.json.encode(q)) != a[1] { return "The quote changed." }
+    if op == "node.status" { return std.json.encode(job) }
+    if op == "node.confirm" {
+        if job.state != "quoted" { return "This quote has already been used." }
+        let personal = q.transport == "personal" && q.max_cents > 0
+        if personal && (a.len() != 4 || a[3] != "accept-variable-provider-bill") {
+            return "Provider charges may exceed the estimate. Review the quote before authorizing."
+        }
+        if (!personal && a.len() != 3) || number(a[2]) != q.max_cents { return "Confirm the exact quoted hold in cents." }
+        if std.sys.Clock.wall().ns >= q.expires_ns { return "This quote expired. Ask for a new quote." }
+        let current = plan(p,q.target,q.fresh,q.intent,q.expires_ns)?
+        if current.id != a[1] { return "The plan changed. Ask for a new quote." }
+        for step in current.steps {
+            if step.missing_key { return "Set up the selected provider credential before generating." }
+        }
+        if personal {
+            let ep = endpoint()?
+            let path = "${ep.dir}/quote-${a[1]}"
+            if (std.sys.Fs.read_text(path) ?? "") != a[1] { return "Request a fresh local quote." }
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ep.dir))?
+        }
+        job.reserved = q.max_cents
+        checkpoint(mut job,"accepted")?
+        return advance(mut p,mut job,true)?
+    }
+    if (op == "node.deny" || op == "node.cancel") && job.state == "quoted" {
+        if q.transport == "personal" {
+            let ep = endpoint()?
+            std.sys.Fs.remove("${ep.dir}/quote-${a[1]}") ?? ()
+        }
+        checkpoint(mut job,"denied")?
+        return std.json.encode(job)
+    }
+    if op == "node.cancel" && (job.state == "pending" || job.state == "accepted") {
+        // Local detach only. A submitted request may still settle.
+        if job.state == "accepted" { job.reserved = 0 }
+        checkpoint(mut job,"cancelled")?
+        return std.json.encode(job)
+    }
+    if op == "node.poll" {
+        if q.transport == "personal" && job.state == "pending" {
+            let ep = endpoint()?
+            let receipt = std.sys.Fs.read_text("${ep.dir}/pending-${a[1]}") ?? ""
+            if receipt != digest(job.task) { return "This job has no local submission receipt." }
+        }
+        if job.state == "pending" || job.state == "accepted" { return advance(mut p,mut job,false)? }
+        return attach(mut p,job)?
+    }
+    "Check the job state before continuing."
+}

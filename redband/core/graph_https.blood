@@ -1,0 +1,172 @@
+namespace rb
+
+priv fn service_root(mode: str, provider: str) -> str needs { std.sys.Env } {
+    if mode == "loopback" {
+        let port = number(std.os.env("REDBAND_FIXTURE_PORT") ?? "")
+        if port < 1024 || port > 65535 { return "" }
+        return "https://127.0.0.1:$port/"
+    }
+    if mode != "personal" { return "" }
+    match provider {
+        "openai" => "https://api.openai.com/"
+        "google" => "https://generativelanguage.googleapis.com/"
+        "kling" => "https://api-singapore.klingai.com/"
+        _ => ""
+    }
+}
+
+// System libcurl, no user curlrc, proxies, redirects or URL globbing.
+// Credentialed requests and unauthenticated media use separate processes.
+priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let mode = provider_mode()
+    let root = service_root(mode,s.provider)
+    if root == "" || !valid(s.take) { return "" }
+    let timeout = if mode == "loopback" { "8" } else { "300" }
+    let limit = if media { "134217728" } else { "33554432" }
+    let args: Vec<str> = ["--disable","--silent","--fail","--noproxy","*","--proto","=https","--globoff",
+                          "--max-time",timeout.clone(),"--max-filesize",limit.clone()]
+    if mode == "loopback" {
+        let dir = std.os.env("REDBAND_FIXTURES") ?? ""
+        if !dir.starts_with("/") { return "" }
+        args.push("--cacert")
+        args.push("$dir/ca.pem")
+    }
+    if media {
+        let url = if mode == "loopback" { "$root$route" } else { route.clone() }
+        if mode == "personal" && !url.starts_with("https://v1.klingai.com/") { return "" }
+        for b in std.bytes.of_str(url) { if b < 33 || b > 126 || b == 34 || b == 92 { return "" } }
+        let dest = stage(s)
+        std.sys.Fs.write_atomic(dest,"")?
+        args.push("--output")
+        args.push(dest.clone())
+        // Keep signed result URLs out of command lines and job records.
+        args.push("--config")
+        args.push("-")
+        let child = std.sys.spawn_stdin(std.sys.Command {
+            program:"/usr/bin/curl",args:move args,cwd:".",env:.Some([]),stdout:.Null,stderr:.Null,timeout_ns:310000000000
+        })?
+        child.write_all("url = \"$url\"\n") ?? { child.abort()
+            return "" }
+        if success(child.close()?) { return "ok" }
+        return ""
+    }
+    args.push("$root$route")
+    args.push("--header")
+    args.push("@-")
+    if s.provider == "google" {
+        args.push("--header")
+        args.push("Api-Revision: 2026-05-20")
+    }
+    let tmp = "jobs/${s.take}.request"
+    if body != "" {
+        std.sys.Fs.write_atomic(tmp,body)?
+        args.push("--header")
+        args.push("Content-Type: application/json")
+        args.push("--data-binary")
+        args.push("@$tmp")
+    }
+    defer { if body != "" { std.sys.Fs.remove(tmp) ?? () } }
+    let cmd = std.sys.Command {
+        program:"/usr/bin/curl",args:move args,cwd:".",env:.Some([]),stdout:.Capture,stderr:.Null,timeout_ns:310000000000
+    }
+    send_request(cmd,mode,s.provider)?
+}
+
+
+priv fn request_body(p: Project, s: Step) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prompt = std.json.encode(s.prompt)
+    let model = std.json.encode(s.model)
+    let total: u64 = 0
+    let parts: Vec<str> = []
+    for r in s.inputs {
+        let i = asset_index(p,r.asset)
+        if i == p.assets.len() { return "" }
+        let path = p.assets[i].path
+        let mime = if path.ends_with(".png") { "image/png" }
+            else if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" }
+            else if path.ends_with(".webp") { "image/webp" }
+            else { return "" }
+        let size = std.sys.Fs.stat(path)?.len
+        if size > 16000000-total { return "" }
+        total += size
+        let data = std.enc.base64_str(std.sys.Fs.read(path)?,.Standard)
+        let block = match s.provider {
+            "openai" => "{\"image_url\":\"data:$mime;base64,$data\"}"
+            "google" => "{\"type\":\"image\",\"data\":\"$data\",\"mime_type\":\"$mime\"}"
+            _ => "{\"type\":\"first_frame\",\"url\":\"$data\"}"
+        }
+        parts.push(move block)
+    }
+    let refs = std.text.join(parts,",")
+    let more = if refs.is_empty() { "" } else { ",$refs" }
+    match s.provider {
+        "openai" => {
+            let images = if refs.is_empty() { "" } else { ",\"images\":[$refs]" }
+            "{\"model\":$model,\"prompt\":$prompt,\"quality\":\"low\",\"size\":\"1024x1024\",\"output_format\":\"png\"$images}"
+        }
+        "google" => "{\"model\":$model,\"input\":[{\"type\":\"text\",\"text\":$prompt}$more],\"response_format\":{\"type\":\"image\",\"mime_type\":\"image/png\",\"image_size\":\"1K\"},\"generation_config\":{\"thinking_level\":\"medium\"},\"store\":false}"
+        "kling" => {
+            let settings = "\"duration\":5,\"audio\":\"off\",\"resolution\":\"720p\""
+            if refs.is_empty() {
+                "{\"prompt\":$prompt,\"settings\":{$settings,\"aspect_ratio\":\"16:9\"}}"
+            } else {
+                "{\"contents\":[{\"type\":\"prompt\",\"text\":$prompt}$more],\"settings\":{$settings}}"
+            }
+        }
+        _ => ""
+    }
+}
+
+priv fn json_field(value: std.json.Value, path: str) -> str {
+    let item = value.clone()
+    for key in path.split(".") {
+        if key == "0" { item = item.at(0) ?? { return "" } }
+        else { item = item.get(key) ?? { return "" } }
+    }
+    item.as_str() ?? ""
+}
+
+priv fn provider_https(p: Project, s: Step, mut task: str, polling: bool, mut billed: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let edit = !s.inputs.is_empty()
+    if polling && (!valid(task) || s.provider != "kling") { return "check-run" }
+    let route = match s.provider {
+        "openai" => if edit { "v1/images/edits" } else { "v1/images/generations" }
+        "google" => "v1beta/interactions"
+        "kling" => if polling { "tasks?task_ids=$task" }
+            else if edit { "image-to-video/kling-3.0" } else { "text-to-video/kling-3.0" }
+        _ => { return "failed" }
+    }
+    let body = if polling { "" } else { request_body(p,s)? }
+    if !polling && body == "" { return "failed" }
+    let response = transfer(s,route,body,false)?
+    let uncertain = if polling { "pending" } else { "check-run" }
+    let value = std.json.Value.parse(response) ?? { return uncertain }
+    if value.get_view("error").is_some() || json_field(value,"status") == "failed" { return "failed" }
+    if s.provider == "kling" {
+        if !polling {
+            let id = json_field(value,"data.id")
+            if !valid(id) { return "check-run" }
+            task = move id
+            return "pending"
+        }
+        let status = json_field(value,"data.0.status")
+        if status == "failed" { return "failed" }
+        if status != "succeeded" { return "pending" }
+        if json_field(value,"data.0.id") != task { return "check-run" }
+        let url = json_field(value,"data.0.outputs.0.url")
+        let local = provider_mode() == "loopback"
+        if (local && url != "/results/$task.mp4") || (!local && !url.starts_with("https://v1.klingai.com/")) { return "check-run" }
+        let result = if local { "results/$task.mp4" } else { url.clone() }
+        if transfer(s,result,"",true)? != "ok" { return "pending" }
+    } else {
+        let field = if s.provider == "openai" { "data.0.b64_json" } else { "steps.0.content.0.data" }
+        let data = json_field(value,field)
+        if data.is_empty() { return "failed" }
+        let bytes = std.enc.base64_decode_vec(data,.Standard)?
+        std.sys.Fs.write_atomic(stage(s),bytes)?
+    }
+    billed = usage_cents(s.provider,value)
+    "ready"
+}

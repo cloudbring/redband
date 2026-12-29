@@ -1,0 +1,131 @@
+namespace rb
+
+priv const REQUEST_LIMIT: u64 = 1048576
+priv const RESPONSE_LIMIT: u64 = 16777216
+
+priv fn same_user(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let uid = std.os.current_euid() ?? { return false }
+    let peer = std.sys.Unix.peer(fd) ?? { return false }
+    peer.uid() == uid
+}
+
+// One absolute deadline per frame, including clients sending a byte at a time.
+priv fn wait_io(deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= deadline {
+        fail std.sys.IoError { kind:.TimedOut, path:"socket" }
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns:1000000 })
+}
+
+priv fn read_exact(fd: std.os.Fd, size: u64, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < size {
+        let n = try { std.sys.Net.recv_upto(fd,mut b,size-b.len())? } catch {
+            std.sys.IoError { kind:.WouldBlock, .. } => { wait_io(deadline)?; continue }
+            _ => ?
+        }
+        if n == 0 { fail std.sys.IoError { kind:.UnexpectedEof, path:"socket" } }
+        if std.sys.Clock.now() >= deadline { fail std.sys.IoError { kind:.TimedOut, path:"socket" } }
+    }
+    move b
+}
+
+priv fn receive(fd: std.os.Fd, limit: u64, timeout: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now()+timeout
+    let header = read_exact(fd,4,deadline)?
+    let size = std.bytes.load_u32_be(header,0).to_u64()
+    if size == 0 || size > limit { return "" }
+    read_exact(fd,size,deadline)?.to_str()?
+}
+
+priv fn transmit(fd: std.os.Fd, text: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(text.len().to_u32())
+    frame.push_str(text)
+    let deadline = std.sys.Clock.now()+2000000000
+    let sent: u64 = 0
+    while sent < frame.len() {
+        let n = try { std.sys.Net.send_from(fd,frame,sent)? } catch {
+            std.sys.IoError { kind:.WouldBlock, .. } => { wait_io(deadline)?; continue }
+            _ => ?
+        }
+        sent += n
+        if n == 0 || std.sys.Clock.now() >= deadline { wait_io(deadline)? }
+    }
+}
+
+priv fn exchange(ep: Endpoint, request: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if request.len() > REQUEST_LIMIT { return problem("","too_large","Send a smaller request.") }
+    let fd = std.sys.Unix.connect("${ep.dir}/engine.sock")?
+    defer std.sys.Net.close_quiet(move fd)
+    if !same_user(fd) { return problem("","denied","Check socket ownership.") }
+    std.sys.Net.set_nonblocking(fd,true)?
+    transmit(fd,request)?
+    let reply = receive(fd,RESPONSE_LIMIT,86400000000000)?
+    if reply == "" { return problem("","bad_reply","Check the server version.") }
+    reply
+}
+
+priv fn connection(ep: Endpoint, fd: std.os.Fd)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
+    fails { std.sys.IoError } {
+    if !same_user(fd) { return }
+    std.sys.Net.set_nonblocking(fd,true)?
+    let text = receive(fd,REQUEST_LIMIT,2000000000) ?? ""
+    let reply = handle(ep,text) ?? problem("","unavailable","Check local storage and project state.")
+    if reply.len() > RESPONSE_LIMIT {
+        transmit(fd,problem("","too_large","Choose a smaller result."))?
+    } else {
+        transmit(fd,reply)?
+    }
+}
+
+priv fn listen_local(ep: Endpoint) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Some(lock) = std.sys.Fs.try_lock_path("${ep.dir}/server.lock")? else {
+        std.sys.Stdio.eprintln("This project already has a server.")
+        return 1
+    }
+    defer lock.release()
+    let path = "${ep.dir}/engine.sock"
+    if std.sys.Fs.exists(path)? {
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .Other || info.mode & 61440 != 49152 {
+            std.sys.Stdio.eprintln("Move the unexpected file at $path.")
+            return 1
+        }
+        std.sys.Fs.remove(path)?
+    }
+    let socket = std.sys.Unix.listen_with_mode(path,16,384)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Stdio.eprintln("Listening on $path")
+    loop {
+        let client = std.sys.Unix.accept(socket)?
+        defer std.sys.Net.close_quiet(move client)
+        connection(ep,client) ?? ()
+    }
+}
+
+pub fn transport(a: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
+    let ep = endpoint()?
+    provide { std.sys.Unix.Live } {
+        if a.len() == 1 && a[0] == "serve" { return listen_local(ep)? }
+        if a.len() >= 1 && (a[0] == "grant" || a[0] == "revoke") { return grants(ep,a)? }
+        let token = std.sys.Env.var("REDBAND_TOKEN") ?? ""
+        if token.len() != 64 {
+            std.sys.Stdio.eprintln("Set REDBAND_TOKEN to a project grant.")
+            return 2
+        }
+        if a.len() == 1 && a[0] == "mcp" { return mcp_loop(ep,token)? }
+        if a.len() > 1 && a[0] == "call" { return socket_call(ep,token,a)? }
+        std.sys.Stdio.eprintln("Use serve, grant, revoke, mcp or call OP [ARGS].")
+        return 2
+    }
+}
