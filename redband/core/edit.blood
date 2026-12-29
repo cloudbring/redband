@@ -91,7 +91,10 @@ pub fn edit(mut p: Project, a: Vec<str>) -> str {
             if tail.fade_out > tail.duration || c.fade_in > c.duration { return "Shorten the fade before splitting." }
             p.clips.push(move tail)
         }
-        "clip.replace" if a.len() == 3 => { c.src = a[2].clone() }
+        "clip.replace" if a.len() == 3 => {
+            if c.src != a[2] { c.node = "" }
+            c.src = a[2].clone()
+        }
         "clip.group" if a.len() == 3 => { c.group = a[2].clone() }
         "clip.audio" if a.len() == 5 => {
             c.gain = number(a[2])

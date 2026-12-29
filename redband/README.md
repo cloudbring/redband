@@ -15,7 +15,7 @@ rb project.create trial 24000 1001 1920 1080
 rb desktop
 ```
 
-Keep the tools together. The package links to the native libraries on the host. It is a developer build with no signing, notarization or bundled runtime libraries. Use local projects and media you trust. The GUI runs with the current folder as its project. Open another project by launching from that folder. Press Tab for keyboard focus. From the canvas, place nodes, select a port, connect the destination, and open the timeline from Video editor. For a local demonstration use `REDBAND_PRETEND=1 rb desktop`. Personal-key confirmation is restricted to the owner CLI.
+Keep the tools together. This developer build requires FFmpeg and ffprobe on PATH. The macOS build uses Python 3 at packaging time to copy the UI libraries and apply ad hoc signatures. It is not notarized. The Linux package collects non-system Bloodshot dependencies. Install the distribution libraries in [the runtime test](tests/desktop.Dockerfile). Check library licenses and distribution terms before sharing a bundle externally. Use local projects and media you trust. The GUI runs with the current folder as its project. Open another project by launching from that folder. Press Tab for keyboard focus. From the canvas, place nodes, select a port, connect the destination, and open the timeline from Video editor. For a local demonstration use `REDBAND_PRETEND=1 rb desktop`. Personal-key confirmation is restricted to the owner CLI.
 
 ## Work with the engine
 
@@ -38,6 +38,7 @@ Use `--revision N` before a command for optimistic concurrency. A stale revision
 
 Back up a closed project by copying the directory, including media, history and jobs. Cache files are optional. Do not share private inputs, prompts or job data publicly. Client grants are stored outside the project. Each save writes an immutable numbered snapshot and updates the current document. Use `project.recover N` with the latest valid snapshot number if the current document is missing or unreadable. It preserves unreadable head bytes. For ordinary revisions use undo and redo. The experimental history has no automatic retention policy.
 
+- [Desktop and shortcuts](SCREENS.md)
 - [Graph, takes and provider safety](GRAPH.md)
 - [Frame queries, keyframes, motion and export](RENDER.md)
 - [Unix socket, scoped grants and MCP](TRANSPORT.md)
@@ -64,10 +65,41 @@ rb audio.dialogue mix hostMic guestMic '[{"at":0,"offset":24,"duration":120,"mic
 
 The mixer uses −4 dB host and +5 dB guest gain before normalization, 6 ms ramps at switches and a single-pass FFmpeg loudness target of −16 LUFS and −1.5 dBTP. Verify the levels for your recordings. To change the recipe in `jobs/dialogue-mix.json`, submit a new mix ID and replace the clip.
 
-For long edits with a continuous audio master, use `reel.part SPAN INDEX` for each zero-based section and `reel.finish SPAN NAME` with the same span in frames. Run two part commands concurrently for independent sections. Reissue them after changes to reuse unchanged sections. Keep the revision pinned during a production run. Finishing validates all section hashes, joins the picture stream, adds the continuous mix and verifies the frame count. Keep the number of different images per section below Bloodshot's 64-image ceiling. For a full multitrack audio export use `export`. Frame cache trimming does not evict movie sections.
+For long edits with a continuous audio master, use `reel.part SPAN INDEX` for each zero-based section and `reel.finish SPAN NAME` with the same span in frames. Run two part commands concurrently for independent sections. Reissue them after changes to reuse unchanged sections. Keep the revision pinned during a production run. Finishing validates all section hashes, joins the picture stream, adds the continuous mix and verifies the frame count. Keep each section below Bloodshot's 64-image ceiling. On a still texture budget error Redband automatically splits the section and rejoins its two halves. For a full multitrack audio export use `export`. Frame cache trimming does not evict movie sections.
+
+## Reviewing and correcting graphics
+
+Give each illustrated beat a group ID in the input to `story.compose`. Save a prompt for every panel that needs to retain takes. Use these commands to navigate without reading the entire project.
+
+```sh
+rb story.inspect intro
+rb resource.get "$preview_uri"
+rb reel.plan 1800
+rb asset.ingest fixed /absolute/path/to/revised.png
+rb story.revise panel_one fixed
+rb reel.plan 1800
+```
+
+Take the preview URI from the first response. It also includes the isolated layer, source asset and clip recipe. Follow the clip's node link to the saved prompt. The revision changes the pinned image and the node's selected take in one undo step. Other pins retain their images. For a disconnected substitution, `clip.replace` clears the old node link. `reel.plan` reports the cache keys and presence of each section. Presence is a quick hint. Both reuse and final assembly verify the bytes before accepting a section.
+
+Use `audio.effects` with imported mono 48 kHz signed 16-bit PCM WAVs to layer timed cues over a voice track. Each cue starts at an absolute sample. Points use increasing samples relative to the start, with linear gain in millionths. The first point must be at zero. The last point ends the cue. Cues stop at the end of either recording. Mixing uses one-second blocks and targets −16.5 LUFS and −1.5 dBTP. Check actual levels before delivery.
+
+```sh
+rb audio.effects mastered voice '[{"src":"click","at":96000,"offset":0,"points":[{"sample":0,"gain":200000},{"sample":12000,"gain":0}]}]'
+rb reel.finish 1800 episode mastered
+```
+
+This applies the alternate mix to the joined movie and keeps the original voice on the timeline. The receipt names the actual audio file. The editable request is in `jobs/effects-mastered.json`. To audition a mix on the timeline use `clip.replace voice mastered`. This changes the project revision and can invalidate sections.
 
 ## Verification
 
-Run `sh redband/tests/production.sh /absolute/path/to/rb` from this repository after installing the Fil test dependencies. It uses synthetic media, temporary projects and local HTTPS fixtures. For the desktop tests point `REDBAND_BIN`, `REDBAND_SHOT` and `REDBAND_DESKTOP` to engine, bloodshot and desktop in the tools directory. Run `python3 redband/desktop/tests/screens.py /path/to/empty/folder` on a graphical session. On Linux use `sh redband/desktop/tests/input.sh` for an isolated X11 interaction test.
+Run `sh redband/tests/production.sh /absolute/path/to/rb` from this repository after installing the Fil test dependencies. It uses synthetic media, temporary projects and local HTTPS fixtures. For the desktop tests point `REDBAND_BIN`, `REDBAND_SHOT` `REDBAND_DESKTOP` and `REDBAND_PLAYER` to engine, bloodshot, desktop and rb-player in the tools directory. Run `python3 redband/desktop/tests/screens.py /path/to/empty/folder` on a graphical session. On Linux use `sh redband/desktop/tests/input.sh` for an isolated X11 interaction test.
 
-This is an experimental slice. The desktop covers Home, Library, Canvas, Video and Settings. Missing pieces include complete Fil dialogs and states, an integrated live multitrack monitor, a graphical credential and permissions manager, comprehensive accessibility and a signed clean-machine installer. Session updates use polling. The engine handles one socket client operation at a time. Some Linux drivers need software Vulkan. A ten-minute playback test exceeded the one-frame queue lag goal on a busy Linux host. Do not assume production readiness from a successful export.
+For a 4K section above the texture limit run `python3 redband/tests/dense.py /absolute/path/to/rb`. Test a fresh Linux runtime with the following commands from the repository root.
+
+```sh
+docker build -t redband-runtime - < redband/tests/desktop.Dockerfile
+docker run --rm --network=none -v "$HOME/redband-bin:/tools:ro" -v "$PWD/redband/tests:/tests:ro" -v "$PWD/redband/desktop/tests:/desktop:ro" redband-runtime
+```
+
+This is experimental. The desktop covers Home, Library, Canvas, Video, Settings, Usage and Agents. The monitor renders frames on demand and plays a prepared range in a separate native window. Credential setup and grant creation remain owner operations. Some Fil dialogs, states, accessible navigation and distribution packaging remain incomplete. Session updates use polling. The engine handles one socket client operation at a time. Some Linux drivers need software Vulkan. See [joint acceptance results](ACCEPTANCE.md) before relying on playback.

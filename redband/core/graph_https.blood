@@ -22,9 +22,9 @@ priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
     let mode = provider_mode()
     let root = service_root(mode,s.provider)
     if root == "" || !valid(s.take) { return "" }
-    let timeout = if mode == "loopback" { "8" } else { "300" }
+    let timeout = if mode == "loopback" { "2" } else { "300" }
     let limit = if media { "134217728" } else { "33554432" }
-    let args: Vec<str> = ["--disable","--silent","--fail","--noproxy","*","--proto","=https","--globoff",
+    let args: Vec<str> = ["--disable","--silent","--noproxy","*","--proto","=https","--globoff",
                           "--max-time",timeout.clone(),"--max-filesize",limit.clone()]
     if mode == "loopback" {
         let dir = std.os.env("REDBAND_FIXTURES") ?? ""
@@ -33,6 +33,7 @@ priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
         args.push("$dir/ca.pem")
     }
     if media {
+        args.push("--fail")
         let url = if mode == "loopback" { "$root$route" } else { route.clone() }
         if mode == "personal" && !url.starts_with("https://v1.klingai.com/") { return "" }
         for b in std.bytes.of_str(url) { if b < 33 || b > 126 || b == 34 || b == 92 { return "" } }
@@ -51,6 +52,8 @@ priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
         if success(child.close()?) { return "ok" }
         return ""
     }
+    args.push("--write-out")
+    args.push("%{http_code}")
     args.push("$root$route")
     args.push("--header")
     args.push("@-")
@@ -70,7 +73,15 @@ priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
     let cmd = std.sys.Command {
         program:"/usr/bin/curl",args:move args,cwd:".",env:.Some([]),stdout:.Capture,stderr:.Null,timeout_ns:310000000000
     }
-    send_request(cmd,mode,s.provider)?
+    let response = send_request(cmd,mode,s.provider)?
+    if response.len() < 3 { return "" }
+    let start = response.len()-3
+    let status = number(response[start..])
+    if status >= 200 && status < 300 { return response[0..start].clone() }
+    // The provider rejected the POST before accepting work. Never persist
+    // response text, which may include request details or credentials.
+    if status >= 400 && status < 500 && status != 408 { return "rejected" }
+    ""
 }
 
 
@@ -82,21 +93,36 @@ priv fn attachment_type(path: str) -> str {
     ""
 }
 
-priv fn request_body(p: Project, s: Step) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn submission_route(s: Step) -> str {
+    let edit = !s.inputs.is_empty()
+    match s.provider {
+        "openai" => if edit { "v1/images/edits" } else { "v1/images/generations" }
+        "google" => "v1beta/interactions"
+        "kling" => if edit { "image-to-video/kling-3.0" } else { "text-to-video/kling-3.0" }
+        _ => ""
+    }
+}
+
+priv fn request_body(p: Project, s: Step, preview: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let prompt = std.json.encode(s.prompt)
     let model = std.json.encode(s.model)
     let total: u64 = 0
     let parts: Vec<str> = []
     for r in s.inputs {
         let i = asset_index(p,r.asset)
-        if i == p.assets.len() { return "" }
-        let path = p.assets[i].path
-        let mime = attachment_type(path)
+        if !valid(r.asset) || (i == p.assets.len() && !preview) { return "" }
+        let mime = if i == p.assets.len() { "image/png" } else { attachment_type(p.assets[i].path) }
         if mime == "" { return "" }
-        let size = std.sys.Fs.stat(path)?.len
-        if size == 0 || size > 16000000-total { return "" }
-        total += size
-        let data = std.enc.base64_str(std.sys.Fs.read(path)?,.Standard)
+        let data = if preview { "<base64:${r.asset}>" } else {
+            let path = p.assets[i].path
+            let size = std.sys.Fs.stat(path)?.len
+            if size == 0 || size > 16000000-total { return "" }
+            total += size
+            let bytes = std.sys.Fs.read(path)?
+            // Verify the exact buffer being sent, including deferred takes.
+            if bytes.len() != size || std.enc.hex_32(std.hash.blake3(bytes)) != p.assets[i].hash { return "" }
+            std.enc.base64_str(bytes,.Standard)
+        }
         let block = match s.provider {
             "openai" => "{\"image_url\":\"data:$mime;base64,$data\"}"
             "google" => "{\"type\":\"image\",\"data\":\"$data\",\"mime_type\":\"$mime\"}"
@@ -133,43 +159,69 @@ priv fn json_field(value: std.json.Value, path: str) -> str {
     item.as_str() ?? ""
 }
 
+// The provider may precede the output with reasoning or commentary.
+priv fn google_image(value: std.json.Value) -> str {
+    if value.get_view("steps") is .Some(steps) {
+        for i in 0..steps.len() {
+            let step = steps.at(i) ?? { continue }
+            let blocks = step.get("content") ?? { continue }
+            for j in 0..blocks.len() {
+                let block = blocks.at(j) ?? { continue }
+                if json_field(block,"type") != "image" { continue }
+                let data = json_field(block,"data")
+                if data != "" { return move data }
+            }
+        }
+    }
+    json_field(value,"output_image.data")
+}
+
+priv fn video_result(value: std.json.Value) -> str {
+    let data = value.get("data") ?? { return "" }
+    let task = data.at(0) ?? { return "" }
+    let outputs = task.get("outputs") ?? { return "" }
+    for i in 0..outputs.len() {
+        let item = outputs.at(i) ?? { continue }
+        let kind = json_field(item,"type")
+        if kind == "video" || (kind == "" && outputs.len() == 1) { return json_field(item,"url") }
+    }
+    ""
+}
+
 priv fn provider_https(p: Project, s: Step, mut task: str, polling: bool, mut billed: u64) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
-    let edit = !s.inputs.is_empty()
     if polling && (!valid(task) || s.provider != "kling") { return "check-run" }
-    let route = match s.provider {
-        "openai" => if edit { "v1/images/edits" } else { "v1/images/generations" }
-        "google" => "v1beta/interactions"
-        "kling" => if polling { "tasks?task_ids=$task" }
-            else if edit { "image-to-video/kling-3.0" } else { "text-to-video/kling-3.0" }
-        _ => { return "failed" }
-    }
-    let body = if polling { "" } else { request_body(p,s)? }
+    let route = if polling { "tasks?task_ids=$task" } else { submission_route(s) }
+    let body = if polling { "" } else { request_body(p,s,false)? }
     if !polling && body == "" { return "failed" }
     let response = transfer(s,route,body,false)?
     let uncertain = if polling { "pending" } else { "check-run" }
+    if response == "rejected" { return if polling { "pending" } else { "failed" } }
     let value = std.json.Value.parse(response) ?? { return uncertain }
-    if value.get_view("error").is_some() || json_field(value,"status") == "failed" { return "failed" }
+    if value.get_view("error").is_some() || json_field(value,"status") == "failed" {
+        return if polling { "pending" } else { "failed" }
+    }
     if s.provider == "kling" {
+        let code = value.get("code") ?? { return uncertain }
+        if (code.as_u64() ?? std.u64.MAX) != 0 { return if polling { "pending" } else { "failed" } }
         if !polling {
             let id = json_field(value,"data.id")
             if !valid(id) { return "check-run" }
             task = move id
             return "pending"
         }
+        if json_field(value,"data.0.id") != task { return "pending" }
         let status = json_field(value,"data.0.status")
         if status == "failed" { return "failed" }
         if status != "succeeded" { return "pending" }
-        if json_field(value,"data.0.id") != task { return "check-run" }
-        let url = json_field(value,"data.0.outputs.0.url")
+        let url = video_result(value)
         let local = provider_mode() == "loopback"
         if (local && url != "/results/$task.mp4") || (!local && !url.starts_with("https://v1.klingai.com/")) { return "check-run" }
         let result = if local { "results/$task.mp4" } else { url.clone() }
         if transfer(s,result,"",true)? != "ok" { return "pending" }
     } else {
-        let field = if s.provider == "openai" { "data.0.b64_json" } else { "steps.0.content.0.data" }
-        let data = json_field(value,field)
-        if data.is_empty() { return "failed" }
+        let data = if s.provider == "openai" { json_field(value,"data.0.b64_json") } else { google_image(value) }
+        if data.is_empty() { return "check-run" }
         let bytes = std.enc.base64_decode_vec(data,.Standard)?
         std.sys.Fs.write_atomic(stage(s),bytes)?
     }

@@ -117,6 +117,7 @@ pub fn transport(a: Vec<str>) -> u8
     let ep = endpoint()?
     provide { std.sys.Unix.Live } {
         if a.len() == 1 && a[0] == "serve" { return listen_local(ep)? }
+        if a.len() == 1 && a[0] == "grant.list" { std.sys.Stdio.write_out(list_grants(ep)?)?; return 0 }
         if a.len() >= 1 && (a[0] == "grant" || a[0] == "revoke") { return grants(ep,a)? }
         let token = std.sys.Env.var("REDBAND_TOKEN") ?? ""
         if token.len() != 64 {

@@ -6,9 +6,18 @@ priv fn press(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, Pic
     s.dy = y
     let action = hit(s,x,y)
     if s.modal == "" {
+        if action.starts_with("asset ") && s.view.screen == "Video" {
+            s.drag = action.clone()
+            return
+        }
+        if action.starts_with("node ") && Native.modifiers()%4 != 0 {
+            toggle_node(mut s,action[5..action.len()].clone())
+            return
+        }
         if action.starts_with("node ") || action.starts_with("clip ") || action.starts_with("end ") || action.starts_with("out ") { s.drag = action.clone() }
         if action == "" && s.view.screen == "Canvas" && x >= 232 && y > 59 {
             s.drag = "pan"
+            s.picks.clear()
             s.view.selected = ""
             s.wire = ""
         }
@@ -39,10 +48,26 @@ priv fn motion(mut s: State, x: i64, y: i64) {
 priv fn release(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, Picker, std.sys.Env } {
     let action = s.drag.clone()
     s.drag = ""
+    if action.starts_with("asset ") {
+        let top = baseline(s)+78
+        if x >= 126 && x < s.w-15 && y >= top && y < top+176 {
+            s.track = s.track/4*4+((y-top)/44).to_u64()
+            let start = frame_at(s,x)
+            seek(mut s,start)
+            activate(mut s,action)
+        } else if hit(s,x,y) == action { activate(mut s,action) }
+        return
+    }
     if action == "" || (x == s.dx && y == s.dy) { return }
     if action.starts_with("out ") {
         let dest = hit(s,x,y)
         if dest.starts_with("in ") { activate(mut s,dest) }
+        else if dest == "" && s.wire != "" && x > 232 && y > 60 && y < s.h-60 {
+            s.connect = std.mem.take(mut s.wire)
+            s.drop_x = (x-s.pan_x)*100/s.view.zoom.to_i64()
+            s.drop_y = (y-s.pan_y)*100/s.view.zoom.to_i64()-75
+            modal(mut s,"Next node","")
+        }
         return
     }
     let id = s.view.selected.clone()
@@ -50,9 +75,7 @@ priv fn release(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, P
         let i = selected(s)
         if i >= s.p.nodes.len() { return }
         let z = s.view.zoom.to_i64()
-        let nx = s.p.nodes[i].x%10000000+(x-s.dx)*100/z
-        let ny = s.p.nodes[i].y%10000000+(y-s.dy)*100/z
-        let _ = apply(mut s,["node.move",id,"$nx","$ny"])
+        batch_nodes(mut s,"Move",(x-s.dx)*100/z,(y-s.dy)*100/z,"")
     } else if action.starts_with("clip ") || action.starts_with("end ") {
         let i = clip(s)
         if i >= s.p.clips.len() { return }
@@ -100,7 +123,18 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
     if code == 43 { move_focus(mut s,shift)
         return }
     if code == 40 || code == 88 {
-        let action = if s.focus != "" { s.focus.clone() } else if s.modal == "Takes" { "" } else if s.modal != "" { "Apply" } else { "tool Edit" }
+        if shift && long_field(s.modal) { type_text(mut s,"\n")
+            return }
+        let action = if s.focus != "" { s.focus.clone() } else if s.modal == "Takes" { "" }
+            else if s.modal != "" { "Apply" } else if s.view.screen == "Canvas" { "tool Edit" } else { "" }
+        if s.modal == "" && s.view.screen == "Canvas" && (s.focus == "" || s.focus == "node ${s.view.selected}") {
+            let i = selected(s)
+            if i < s.p.nodes.len() {
+                let kind = s.p.nodes[i].kind.clone()
+                if kind == "image" || kind == "google" || kind == "video" { action = "tool Run" }
+                else { action = "tool Edit" }
+            }
+        }
         if action != "" { activate(mut s,action) }
         return
     }
@@ -109,11 +143,12 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
         else { s.status = ""
             s.focus = ""
             s.wire = ""
+            s.picks.clear()
             s.view.selected = "" }
         return
     }
     if s.modal != "" {
-        if s.modal == "Takes" || s.modal == "Confirm" {
+        if s.modal == "Takes" || s.modal == "Confirm" || s.modal == "Next node" || s.modal == "Revoke access" {
             if code == 81 || code == 82 { wheel(mut s,if code == 81 { -1 } else { 1 }) }
             return
         }
@@ -126,6 +161,14 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
                 type_text(mut s,filename(value))
             }
         }
+        if code == 74 || code == 77 {
+            s.all = false
+            s.cursor = if code == 74 { 0 } else { s.input.len() }
+        }
+        if (code == 81 || code == 82) && long_field(s.modal) {
+            s.all = false
+            move_line(mut s,code == 81)
+        }
         if code == 79 || code == 80 {
             s.all = false
             if code == 79 && s.cursor < s.input.len() { s.cursor = std.text.next_grapheme(s.input,s.cursor) }
@@ -136,6 +179,15 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
     if command_key {
         match code {
             29 => activate(mut s,if shift { "redo" } else { "undo" })
+            28 => activate(mut s,"redo")
+            4 if s.view.screen == "Canvas" => select_nodes(mut s,false)
+            7 if s.view.screen == "Canvas" => activate(mut s,"Duplicate")
+            10 if s.view.screen == "Canvas" => activate(mut s,"tool Group")
+            10 if s.view.screen == "Video" => activate(mut s,"Group")
+            45 if s.view.screen == "Canvas" => activate(mut s,"less")
+            46 if s.view.screen == "Canvas" => activate(mut s,"more")
+            9 if s.view.screen == "Library" => activate(mut s,"Find")
+            24 => activate(mut s,"Import")
             14 => activate(mut s,"Search")
             12 => activate(mut s,"Import")
             54 => go(mut s,"Settings")
@@ -147,7 +199,13 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
     let n = s.p.nodes.len()
     if s.view.screen == "Canvas" {
         match code {
+            79 | 80 | 81 | 82 if shift && i < n => {
+                let dx:i64 = if code == 79 { 10 } else if code == 80 { -10 } else { 0 }
+                let dy:i64 = if code == 81 { 10 } else if code == 82 { -10 } else { 0 }
+                batch_nodes(mut s,"Move",dx,dy,"")
+            }
             79 | 80 | 81 | 82 if n > 0 => {
+                s.picks.clear()
                 let j = if i == n { 0 } else if code == 79 || code == 81 { (i+1)%n } else { (i+n-1)%n }
                 let node = s.p.nodes[j]
                 s.view.selected = node.id.clone()
@@ -156,10 +214,14 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
                 s.focus = "node ${node.id}"
             }
             42 | 76 if i < n => {
-                let id = s.view.selected.clone()
-                let _ = apply(mut s,["node.remove",id])
+                batch_nodes(mut s,"Remove",0,0,"")
             }
-            17 => activate(mut s,"Prompt")
+            17 | 23 => activate(mut s,"Prompt")
+            12 => activate(mut s,"tool Image")
+            9 => fit_nodes(mut s,false)
+            30 if shift => fit_nodes(mut s,false)
+            31 if shift => fit_nodes(mut s,true)
+            39 if shift => activate(mut s,"reset")
             10 => activate(mut s,"tool Group")
             45 => activate(mut s,"less")
             46 => activate(mut s,"more")
@@ -167,13 +229,29 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
         }
     } else if s.view.screen == "Video" {
         match code {
-            79 => activate(mut s,"next")
-            80 => activate(mut s,"prev")
+            79 | 80 => {
+                let amount = if shift { (s.p.rate+s.p.denominator/2)/s.p.denominator } else { 1 }
+                let f = if code == 79 { s.view.frame+amount } else if s.view.frame >= amount { s.view.frame-amount } else { 0 }
+                seek(mut s,f)
+            }
+            81 | 82 if !shift => next_cut(mut s,code == 81)
             81 if s.track < 1024 => { s.track += 1 }
             82 if s.track > 0 => { s.track -= 1 }
-            44 => activate(mut s,"Preview")
+            74 => seek(mut s,0)
+            77 => {
+                let end = timeline_end(s)
+                if end > 0 { seek(mut s,end-1) }
+            }
+            12 => activate(mut s,"In")
+            18 => activate(mut s,"Out")
+            27 if mods/256%4 != 0 => activate(mut s,"Clear")
+            10 => activate(mut s,"Jump")
+            29 if shift => activate(mut s,"Zoom fit")
+            45 => activate(mut s,"Zoom −")
+            46 => activate(mut s,"Zoom +")
+            44 => activate(mut s,"Review")
             22 => activate(mut s,"Split")
-            42 | 76 => activate(mut s,"Remove")
+            42 | 76 => activate(mut s,if shift { "Ripple" } else { "Remove" })
             _ => ()
         }
     }
@@ -181,10 +259,18 @@ priv fn key(mut s: State, code: u32, mods: u32) needs { std.sys.Process, Native,
 
 priv fn wheel(mut s: State, amount: i64) {
     if amount == 0 { return }
-    if s.modal == "Confirm" {
+    if s.modal == "" && s.view.screen == "Library" { scroll_tiles(mut s,amount) }
+    else if s.modal == "" && s.view.screen == "Agents" {
+        let n = if s.activity { s.audit.len() } else { s.grants.len() }
+        let k = s.scroll-amount
+        if k < 0 { s.scroll = 0 } else if k < n.to_i64() { s.scroll = k }
+    } else if s.modal == "" && s.view.screen == "Usage" {
+        let k = s.scroll-amount
+        if k < 0 { s.scroll = 0 } else if k < s.jobs.len().to_i64() { s.scroll = k }
+    } else if s.modal == "Confirm" {
         let k = s.scroll-amount
         if k < 0 { s.scroll = 0 } else if k < s.details.len().to_i64() { s.scroll = k }
-    } else if s.modal == "Takes" || (s.modal == "" && (s.view.screen == "Library" || s.view.screen == "Home" || s.view.screen == "Video")) {
+    } else if s.modal == "Takes" || (s.modal == "" && (s.view.screen == "Home" || s.view.screen == "Video")) {
         let i = selected(s)
         let n = if s.modal == "Takes" && i < s.p.nodes.len() { s.p.nodes[i].takes.len() } else { s.p.assets.len() }
         let k = s.scroll-amount

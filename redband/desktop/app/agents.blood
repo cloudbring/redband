@@ -1,0 +1,92 @@
+namespace desk
+
+@derive(std.Json)
+priv struct Grant {
+    id: str
+    rights: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Activity {
+    action: str
+    outcome: str
+}
+
+@derive(std.Json)
+priv struct Directory {
+    grants: Vec<Grant>
+    audit: Vec<Activity>
+}
+
+@derive(std.Json,Copy)
+priv struct Revoked {
+    revoked: bool
+}
+
+priv fn read_access(mut s: State) needs { std.sys.Process } {
+    s.access_ready = true
+    s.grants.clear()
+    s.audit.clear()
+    let raw = command(s.bin,["grant.list"])
+    let list = std.json.decode<Directory>(raw) ?? {
+        s.status = "Could not load access. Check the project and engine version."
+        return
+    }
+    s.grants = move list.grants
+    s.audit = move list.audit
+    s.scroll = 0
+}
+
+priv fn revoke_access(mut s: State) needs { std.sys.Process } {
+    let id = s.revoke.clone()
+    modal(mut s,"","")
+    s.revoke = ""
+    if id.len() != 64 { return }
+    let raw = command(s.bin,["revoke",id])
+    let result = std.json.decode<Revoked>(raw) ?? Revoked {revoked:false}
+    s.status = if result.revoked { "Access revoked." } else { "Could not revoke this grant. Check whether it still exists." }
+    s.access_ready = false
+}
+
+priv fn agents(c: u64, mut s: State) needs { Native } {
+    label(c,267,100,296,"Agents",FG,24,true)
+    button(c,mut s,"Access",s.w-380,103,102,"Access",if s.activity { PANEL } else { HOVER })
+    button(c,mut s,"Activity",s.w-270,103,102,"Activity",if s.activity { HOVER } else { PANEL })
+    button(c,mut s,"Refresh",s.w-160,103,104,"Refresh")
+    if s.activity {
+        label(c,267,147,s.w-320,"Recent actions for this project, newest first",SOFT)
+        if s.audit.is_empty() { label(c,267,192,400,"No actions recorded.",QUIET) }
+        for i in 0..s.audit.len() {
+            if i.to_i64() < s.scroll { continue }
+            let y = 183+(i.to_i64()-s.scroll)*43
+            if y+40 > s.h-26 { break }
+            let entry = s.audit[i]
+            box(c,267,y,s.w-312,39,PANEL,5)
+            label(c,288,y+11,210,entry.action,FG)
+            label(c,520,y+11,s.w-580,entry.outcome,SOFT)
+        }
+        return
+    }
+    label(c,267,147,s.w-320,"Access to this project on this computer. Use the owner CLI to issue a new grant.",SOFT)
+    if s.grants.is_empty() && s.status == "" { label(c,267,194,400,"No active grants.",QUIET) }
+    for i in 0..s.grants.len() {
+        if i.to_i64() < s.scroll { continue }
+        let y = 183+(i.to_i64()-s.scroll)*85
+        if y+82 > s.h-26 { break }
+        let grant = s.grants[i].clone()
+        box(c,267,y,s.w-312,77,PANEL,7)
+        label(c,288,y+13,s.w-459,std.text.join(grant.rights,", "),FG,14,true)
+        label(c,288,y+43,s.w-459,grant.id,QUIET,12)
+        button(c,mut s,"Revoke ${grant.id}",s.w-157,y+22,94,"Revoke",HOVER)
+    }
+}
+
+priv fn revoke_sheet(c: u64, mut s: State, x: i64, y: i64) needs { Native } {
+    label(c,x+24,y+76,406,"Future requests with this grant will be denied.",FG)
+    if s.revoke.len() == 64 {
+        label(c,x+24,y+114,406,s.revoke[0..32],SOFT)
+        label(c,x+24,y+135,406,s.revoke[32..64],SOFT)
+    }
+    label(c,x+24,y+181,408,"This does not cancel work already running.",QUIET)
+    button(c,mut s,"ApproveRevoke",x+254,y+246,176,"Revoke access",FG)
+}

@@ -1,0 +1,107 @@
+namespace rb
+
+// Sample times are relative to the cue. Gains use millionths of unity.
+@derive(std.Json,Copy)
+priv struct GainPoint {
+    sample: u64
+    gain: u64
+}
+
+@derive(std.Json)
+priv struct SoundCue {
+    src: str
+    at: u64
+    offset: u64 = 0
+    points: Vec<GainPoint>
+}
+
+priv fn audio_file(p: Project, id: str) -> str {
+    let j = asset_index(p,id)
+    if j == p.assets.len() || p.assets[j].kind != "audio" || shot_media(p,p.assets[j]) == "" { return "" }
+    p.assets[j].path.clone()
+}
+
+priv fn add_cue(mut block: Vec<f64>, start: u64, c: SoundCue, path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer file.close() ?? ()
+    let (lo,hi) = pcm_range(file.view_of())
+    if lo == hi || c.offset >= (hi-lo)/2 { return "Check the effect and its sample offset." }
+    let data = file.view_of()[lo..hi]
+    for j in 1..c.points.len() {
+        let a = c.points[j-1]
+        let b = c.points[j]
+        let first = if c.at+a.sample > start { c.at+a.sample } else { start }
+        let end = if c.at+b.sample < start+block.len() { c.at+b.sample } else { start+block.len() }
+        if first >= end { continue }
+        let slope = (b.gain.to_f64()-a.gain.to_f64())/(b.sample-a.sample).to_f64()
+        for i in first..end {
+            let pos = i-c.at+c.offset
+            if pos >= data.len()/2 { break }
+            let level = a.gain.to_f64()+(i-c.at-a.sample).to_f64()*slope
+            block[i-start] += std.bytes.load_i16_le(data,pos*2).to_f64()*level/1000000.0
+        }
+    }
+    ""
+}
+
+priv fn overlay(p: Project, cues: Vec<SoundCue>, data: [u8], path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let count = data.len()/2
+    for c in cues {
+        let src = audio_file(p,c.src)
+        if src == "" || c.points.len() < 2 || c.points[0].sample != 0 || c.at >= count { return "Check the cue source, start and envelope." }
+        for i in 0..c.points.len() {
+            let k = c.points[i]
+            if k.gain > 4000000 || k.sample > 2000000000 || (i > 0 && k.sample <= c.points[i-1].sample) { return "Use increasing sample times and gains up to 4000000." }
+        }
+        paths.push(src.clone())
+    }
+    let fd = std.sys.Fs.open(path,.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let pcm = std.bytes.Bytes.with_capacity(192000)
+    let block: Vec<f64> = []
+    let start: u64 = 0
+    while start < count {
+        let end = if count-start > 48000 { start+48000 } else { count }
+        block.clear()
+        for i in start..end { block.push(std.bytes.load_i16_le(data,i*2).to_f64()) }
+        for k in 0..cues.len() {
+            let c = cues[k]
+            if c.at >= end || c.at+c.points[c.points.len()-1].sample <= start { continue }
+            let msg = add_cue(mut block,start,c,paths[k])?
+            if msg != "" { return msg }
+        }
+        pcm.clear()
+        for v in block { pcm.push_u32_le(std.f32.to_bits((v/32768.0).to_f32())) }
+        std.sys.Fs.write_all(fd,pcm)?
+        start = end
+    }
+    ""
+}
+
+priv fn effects(mut p: Project, a: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if a.len() != 4 || !valid(a[1]) || asset_index(p,a[1]) < p.assets.len() { return "Use audio.effects NEW_ID VOICE CUES_JSON." }
+    let cues = std.json.decode<Vec<SoundCue>>(a[3]) ?? { return "Check cue JSON." }
+    let path = audio_file(p,a[2])
+    if path == "" || cues.is_empty() || cues.len() > 4096 { return "Import a voice master and provide 1 to 4096 sound cues." }
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer file.close() ?? ()
+    let (lo,hi) = pcm_range(file.view_of())
+    if lo == hi { return "Use mono 48 kHz signed 16-bit PCM WAV recordings." }
+    let raw = "jobs/.${a[1]}.f32le"
+    let wav = "jobs/.${a[1]}.wav"
+    std.sys.Fs.remove(raw) ?? ()
+    defer std.sys.Fs.remove(raw) ?? ()
+    defer std.sys.Fs.remove(wav) ?? ()
+    let msg = overlay(p,cues,file.view_of()[lo..hi],raw)?
+    if msg != "" { return msg }
+    let out = run("ffmpeg",["-v","error","-nostdin","-y","-f","f32le","-ar","48000","-ac","1","-i",raw.clone(),"-af","loudnorm=I=-16.5:TP=-1.5:LRA=11,aresample=48000,apad,atrim=end_sample=${(hi-lo)/2}","-ar","48000","-c:a","pcm_s16le",wav.clone()])?
+    if !success(out) { return "Unable to master the sound cues." }
+    let problem = ingest(mut p,a[1],wav,false)?
+    if problem != "" { return problem }
+    std.sys.Fs.write_atomic("jobs/effects-${a[1]}.json",std.json.encode(a))?
+    ""
+}

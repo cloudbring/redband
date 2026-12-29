@@ -54,7 +54,11 @@ priv fn transport_catalog() -> Vec<TransportOperation> {
         transport_op("clip.remove","edit","ID"),
         transport_op("clip.ripple","edit","ID"),
         transport_op("asset.title","edit","ID TEXT"),
+        transport_op("story.inspect","read","GROUP"),
+        transport_op("story.revise","edit","CLIP IMAGE"),
+        transport_op("reel.plan","read","FRAMES"),
         transport_op("story.compose","edit","STORY_JSON"),
+        transport_op("audio.effects","edit","ID VOICE CUES_JSON"),
         transport_op("audio.dialogue","edit","ID HOST GUEST SEGMENTS_JSON"),
         transport_op("node.create","edit","ID KIND TEXT X Y"),
         transport_op("node.set","edit","ID TEXT"),
@@ -69,7 +73,7 @@ priv fn transport_catalog() -> Vec<TransportOperation> {
         transport_op("asset.relink","files","ID PATH"),
         transport_op("export","export","NAME [START:END]"),
         transport_op("reel.part","export","FRAMES INDEX"),
-        transport_op("reel.finish","export","FRAMES NAME"),
+        transport_op("reel.finish","export","FRAMES NAME [AUDIO]"),
         transport_op("batch","edit","JSON_ARRAY_OF_ARGV")
     ]
 }
@@ -99,7 +103,7 @@ priv fn allows_batch(args: Vec<str>, allowed: Vec<TransportOperation>) -> bool {
         if row.is_empty() { return false }
         let ok = for item in allowed {
             if item.name == row[0] && item.permission == "edit" &&
-                (item.name.starts_with("clip.") || item.name.starts_with("node.") || item.name == "asset.title") {
+                (item.name.starts_with("clip.") || item.name.starts_with("node.") || item.name == "asset.title" || item.name == "story.revise") {
                 break true
             }
         } else { false }

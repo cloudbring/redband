@@ -1,0 +1,90 @@
+namespace desk
+
+priv fn edit_key(mut s: State, c: Clip) {
+    if s.view.frame < c.at || s.view.frame >= c.at+c.duration {
+        s.status = "Move the playhead inside the selected clip."
+        return
+    }
+    let local = (s.view.frame-c.at).to_i64()
+    let pose = MotionKey { at:local }
+    for k in c.motion {
+        if k.at > local { break }
+        pose = k.clone()
+    }
+    modal(mut s,"Keyframe","${pose.tx} ${pose.ty} ${pose.scale} ${pose.opacity} ${pose.rotation} ${pose.ease}")
+}
+
+priv fn upsert_key(mut c: Clip, local: i64, value: str) -> str {
+    let f = value.split_whitespace()
+    let bad = "Enter five integers and an easing name, or clear the field to delete a key."
+    let i:u64 = 0
+    while i < c.motion.len() && c.motion[i].at < local { i += 1 }
+    let exists = i < c.motion.len() && c.motion[i].at == local
+    if value == "" {
+        if !exists { return "There is no keyframe at this position." }
+        let _ = c.motion.remove(i) ?? { return bad }
+        return ""
+    }
+    if f.len() != 6 { return bad }
+    let key = MotionKey {
+        at:local
+        tx:std.num.parse_i64(f[0]) ?? { return bad }
+        ty:std.num.parse_i64(f[1]) ?? { return bad }
+        scale:std.num.parse_u64(f[2]) ?? { return bad }
+        opacity:std.num.parse_u64(f[3]) ?? { return bad }
+        rotation:std.num.parse_i64(f[4]) ?? { return bad }
+        ease:f[5].clone()
+    }
+    if exists { c.motion[i] = move key }
+    else { c.motion.insert(i,move key) ?? { return bad } }
+    ""
+}
+
+priv fn set_box(mut c: Clip, value: str) -> str {
+    let f = value.split_whitespace()
+    let bad = "Enter x, y, width, height and opacity, separated by spaces."
+    if f.len() != 5 { return bad }
+    c.x = std.num.parse_i64(f[0]) ?? { return bad }
+    c.y = std.num.parse_i64(f[1]) ?? { return bad }
+    c.width = std.num.parse_u64(f[2]) ?? { return bad }
+    c.height = std.num.parse_u64(f[3]) ?? { return bad }
+    c.opacity = std.num.parse_u64(f[4]) ?? { return bad }
+    ""
+}
+
+priv fn source_node(mut s: State, c: Clip) {
+    go(mut s,"Canvas")
+    s.view.selected = c.node.clone()
+    fit_nodes(mut s,true)
+}
+
+priv fn reveal_clip(mut s: State) {
+    let id = s.view.selected.clone()
+    let match_id = ""
+    let start:u64 = 0
+    let row:u64 = 0
+    for c in s.p.clips {
+        if c.node != id { continue }
+        match_id = c.id.clone()
+        start = c.at
+        row = c.track
+        if s.view.frame >= c.at && s.view.frame < c.at+c.duration { break }
+    }
+    if match_id == "" { s.status = "Pin a take to a clip first."
+        return }
+    go(mut s,"Video")
+    s.view.selected = move match_id
+    s.track = row
+    seek(mut s,start)
+}
+
+test "edit and remove a key without disturbing another key" {
+    let item = Clip {id:"title",src:"a",at:10,track:1,duration:24}
+    assert(upsert_key(mut item,14,"20 30 110 80 0 linear") == "")
+    assert(upsert_key(mut item,0,"0 0 100 0 0 smooth") == "")
+    assert(upsert_key(mut item,14,"10 20 100 90 0 hold") == "")
+    assert(item.motion.len() == 2 && item.motion[1].tx == 10 && item.motion[0].ease == "smooth")
+    assert(upsert_key(mut item,0,"") == "")
+    assert(item.motion.len() == 1 && item.motion[0].at == 14)
+    assert(set_box(mut item,"-100 0 960 540 75") == "" && item.x == -100 && item.opacity == 75)
+}

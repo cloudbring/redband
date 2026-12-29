@@ -17,18 +17,26 @@ priv fn node_color(kind: str) -> u64 {
     }
 }
 
+priv fn canvas_hit(mut s: State, name: str, x: i64, y: i64, w: i64, h: i64) {
+    let left = if x < 232 { 232 } else { x }
+    let top = if y < 60 { 60 } else { y }
+    if left < x+w && top < y+h { target(mut s,name,left,top,x+w-left,y+h-top) }
+}
+
 priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64) needs { Native } {
     let n = s.p.nodes[i].clone()
     let x = zx(s,n)
     let y = zy(s,n)
     if x+width < 224 || x > s.w || y+height < 60 || y > s.h { return }
-    let selected = n.id == s.view.selected
+    let selected = picked(s,n.id)
     let color = node_color(n.kind)
     let name = "node ${n.id}"
     let edge = if selected || s.focus == name { ACCENT } else if s.hover == name { QUIET } else { EDGE }
     box(c,x-2,y-2,width+4,height+4,edge,12)
     box(c,x,y,width,height,PANEL,10)
-    target(mut s,name,x,y,width,height)
+    canvas_hit(mut s,name,x,y,width,height)
+    if width < 52 { box(c,x+2,y+2,width-4,height-4,color,2)
+        return }
     box(c,x+10,y+12,8,8,color,4)
     if width < 142 {
         label(c,x+10,y+21,width-19,n.id,FG,11,true)
@@ -42,7 +50,7 @@ priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64) needs { Nati
         if image != "" {
             for a in s.p.assets {
                 if a.id == image && a.path.ends_with(".png") {
-                    shown = picture(c,a.path,x+8,y+31,width-16,height-61)
+                    shown = picture(c,mut s.thumbs,a.path,x+8,y+31,width-16,height-61)
                     break
                 }
             }
@@ -56,7 +64,7 @@ priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64) needs { Nati
         box(c,cx-7,y+height/2-7,14,14,BG,7)
         box(c,cx-5,y+height/2-5,10,10,if end { color } else { ACCENT },5)
         let port = if end { "out" } else { "in" }
-        target(mut s,"$port ${n.id}",cx-10,y+height/2-10,20,20)
+        canvas_hit(mut s,"$port ${n.id}",cx-10,y+height/2-10,20,20)
     }
 }
 
@@ -113,9 +121,23 @@ priv fn canvas(c: u64, mut s: State) needs { Native } {
     button(c,mut s,"less",x,bottom,31,"−")
     button(c,mut s,"reset",x+31,bottom,57,"$z%")
     button(c,mut s,"more",x+88,bottom,31,"+")
+    button(c,mut s,"Fit",18,366,91,"Fit all")
+    button(c,mut s,"Focus",115,366,99,"Fit picks")
     let selected_node = selected(s)
     if selected_node < s.p.nodes.len() {
         let kind = s.p.nodes[selected_node].kind.clone()
+        label(c,22,422,184,"${s.picks.len()+1} selected",SOFT,13,true)
+        button(c,mut s,"Duplicate",18,450,196,"Duplicate    ⌘ / Ctrl D")
+        if s.p.nodes[selected_node].group != "" { button(c,mut s,"Members",18,486,196,"Select group") }
+        if s.p.nodes[selected_node].selected != "" {
+            button(c,mut s,"Place",18,522,196,"Add to timeline")
+            for item in s.p.clips {
+                if item.node == s.view.selected {
+                    button(c,mut s,"Reveal",18,558,196,"Show pinned clip")
+                    break
+                }
+            }
+        } else { label(c,22,534,188,"Shift-click to select more",QUIET,12) }
         if kind == "image" || kind == "google" || kind == "video" {
             button(c,mut s,"tool Fresh",s.w-317,73,102,"New take")
             button(c,mut s,"tool Pin",s.w-208,73,111,"Pin to clip")

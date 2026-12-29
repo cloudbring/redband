@@ -8,7 +8,34 @@ priv fn part_frames(path: str) -> u64 needs { std.sys.Process } fails { std.sys.
     number(probe.stdout.trim())
 }
 
-priv fn produce_part(plan: ShotPlan, start: u64, end: u64, key: str) -> str
+// The concat demuxer interprets every packet on the first input's clock.
+// Rewrap older split sections with a different timescale before concatenation.
+// The verified originals remain immutable and no video is re-encoded.
+@derive(Copy)
+priv struct JoinClock { ticks: u64 = 0 }
+
+priv fn concat_input(key: str, mut clock: JoinClock) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "cache/reels/$key.mp4"
+    let probe = run("ffprobe",["-v","error","-select_streams","v:0","-show_entries","stream=time_base","-of","csv=p=0",path.clone()])?
+    let fields = probe.stdout.trim().split("/")
+    if !success(probe) || fields.len() != 2 || fields[0] != "1" { return "" }
+    let ticks = number(fields[1])
+    if ticks == 0 || ticks > 2147483647 { return "" }
+    if clock.ticks == 0 { clock.ticks = ticks }
+    if ticks == clock.ticks { return "$key.mp4" }
+    let name = "$key-${clock.ticks}.mp4"
+    let dest = "cache/reels/$name"
+    let lock = std.sys.Fs.lock_path(dest)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let tmp = "$dest.part.mp4"
+    let result = run("ffmpeg",["-nostdin","-v","error","-xerror","-y","-i",path.clone(),"-c:v","copy","-an","-video_track_timescale","${clock.ticks}",tmp.clone()])?
+    if !success(result) { return "" }
+    std.sys.Fs.rename(tmp,dest)?
+    name
+}
+
+priv fn produce_part(p: Project, plan: ShotPlan, start: u64, end: u64, key: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let file = "cache/reels/$key.json"
     let path = "cache/reels/$key.mp4"
@@ -21,13 +48,39 @@ priv fn produce_part(plan: ShotPlan, start: u64, end: u64, key: str) -> str
     std.sys.Fs.write_atomic(file,plan.doc)?
     let tmp = "cache/reels/$key.part.mp4"
     let check = run(shot_binary(),["project","validate",file.clone(),"--preflight"])?
-    if !success(check) { return error(shot_problem(check)) }
-    let args: Vec<str> = ["project","render",file.clone(),"--from","f$start","--to","f$end","--no-audio","-o",tmp.clone(),"--replace","--codec"]
-    if std.os.target_os() == 1 {
-        args.append_cloned(["h264_videotoolbox","--video-mbps","32"])
-    } else { args.push("h264") }
-    let result = shot_run(args)?
-    if !success(result) { return error(shot_problem(result)) }
+    if !success(check) {
+        let issue = shot_problem(check)
+        if end-start < 2 || !issue.contains("still textures exceed") { return error(issue) }
+        // Split a dense section on frame boundaries. Keep the outer key so
+        // callers, unaffected sections and a retried join need no new plan.
+        let middle = start+(end-start)/2
+        let list = std.bytes.Bytes.new()
+        list.push_str("ffconcat version 1.0\n")
+        let clock = JoinClock {}
+        for a in [start,middle] {
+            let b = if a == start { middle } else { end }
+            let child = shot_plan(p,a,"all",true,b)
+            if child.problem != "" { return error(child.problem) }
+            let sub = digest("shot-c5612c0-v1/${std.os.target_os()}/$a/$b/${child.doc}")
+            let result = produce_part(p,child,a,b,sub)?
+            if result.starts_with("{\"error\"") { return result }
+            let seconds = (b-a).to_f64()*p.denominator.to_f64()/p.rate.to_f64()
+            let part = concat_input(sub,mut clock)?
+            if part == "" { return error("Could not align split section clocks.") }
+            list.push_str("file $part\nduration $seconds\n")
+        }
+        let input = "cache/reels/$key.ffconcat"
+        std.sys.Fs.write_atomic(input,list)?
+        let joined = run("ffmpeg",["-nostdin","-v","error","-xerror","-y","-f","concat","-i",input.clone(),"-c:v","copy","-an","-video_track_timescale","${clock.ticks}",tmp.clone()])?
+        if !success(joined) { return error(joined.stderr) }
+    } else {
+        let args: Vec<str> = ["project","render",file.clone(),"--from","f$start","--to","f$end","--no-audio","-o",tmp.clone(),"--replace","--codec"]
+        if std.os.target_os() == 1 {
+            args.append_cloned(["h264_videotoolbox","--video-mbps","32"])
+        } else { args.push("h264") }
+        let result = shot_run(args)?
+        if !success(result) { return error(shot_problem(result)) }
+    }
     if part_frames(tmp)? != end-start { return error("Incorrect section duration.") }
     let hash = file_hash(tmp)?
     std.sys.Fs.rename(tmp,path)?
@@ -37,8 +90,9 @@ priv fn produce_part(plan: ShotPlan, start: u64, end: u64, key: str) -> str
 
 priv fn reel(p: Project, args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    if args.len() != 3 || number(args[1]) == 0 || number(args[1]) > 1000000 { return error("Use reel.part FRAMES INDEX or reel.finish FRAMES NAME.") }
+    if (args.len() != 3 && !(args.len() == 4 && args[0] == "reel.finish")) || number(args[1]) == 0 || number(args[1]) > 1000000 { return error("Use reel.part FRAMES INDEX or reel.finish FRAMES NAME [AUDIO].") }
     let span = number(args[1])
+    let review = args[0] == "reel.plan"
     let finish = args[0] == "reel.finish"
     let name = args[2]
     if finish && !valid(name) { return error("Choose a simple export name.") }
@@ -59,27 +113,48 @@ priv fn reel(p: Project, args: Vec<str>) -> str
         }
     }
     if sound == "" || length != total { return error("The audio mix must span the edit.") }
+    // A replacement mix is applied only at final mux. The underlying
+    // picture cache and the timeline's editable voice remain intact.
+    if args.len() == 4 {
+        let j = asset_index(p,args[3])
+        if j == p.assets.len() || p.assets[j].kind != "audio" || p.assets[j].frames != total || shot_media(p,p.assets[j]) == "" {
+            return error("Choose a mix matching the full edit length.")
+        }
+        sound = p.assets[j].path.clone()
+    }
     let count = (total+span-1)/span
     if count > 4096 || (!finish && number(name) >= count) { return error("Check section size and zero-based index.") }
     std.sys.Fs.make_dir_all("cache/reels")?
     let list = std.bytes.Bytes.new()
     list.push_str("ffconcat version 1.0\n")
+    let clock = JoinClock {}
     let keys: Vec<str> = []
     for i in 0..count {
-        if !finish && i != number(name) { continue }
+        if !finish && !review && i != number(name) { continue }
         let start = i*span
         let end = if start+span < total { start+span } else { total }
         let plan = shot_plan(p,start,"all",true,end)
         if plan.problem != "" { return error(plan.problem) }
         let key = digest("shot-c5612c0-v1/${std.os.target_os()}/$start/$end/${plan.doc}")
-        if !finish { return produce_part(plan,start,end,key)? }
+        if review {
+            let ready = (std.sys.Fs.read_text("cache/reels/$key.check") ?? "").len() == 64 && std.sys.Fs.exists("cache/reels/$key.mp4")?
+            keys.push("{\"index\":$i,\"start\":$start,\"end\":$end,\"key\":\"$key\",\"present\":$ready}")
+            continue
+        }
+        if !finish { return produce_part(p,plan,start,end,key)? }
         let checksum = std.sys.Fs.read_text("cache/reels/$key.check") ?? ""
         if checksum.len() != 64 || (file_hash("cache/reels/$key.mp4") ?? "") != checksum { return error("Render section $i before finishing.") }
         let us0 = start*p.denominator*1000000/p.rate
         let us1 = end*p.denominator*1000000/p.rate
         let duration = (us1-us0).to_f64()/1000000.0
-        list.push_str("file $key.mp4\nduration $duration\n")
+        let part = concat_input(key,mut clock)?
+        if part == "" { return error("Could not align section $i to the first section clock.") }
+        list.push_str("file $part\nduration $duration\n")
         keys.push(key.clone())
+    }
+    if review {
+        let parts = std.text.join(keys,",")
+        return "{\"version\":1,\"revision\":${p.revision},\"sections\":[$parts]}"
     }
     let list_path = "cache/reels/${p.revision}-$span.ffconcat"
     std.sys.Fs.write_atomic(list_path,list)?

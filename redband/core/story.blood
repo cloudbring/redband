@@ -86,3 +86,51 @@ pub fn compose(mut p: Project, data: str) -> str {
     p.clips.push(move voice)
     ""
 }
+
+// Keep the outgoing take in the graph, including when updating artwork
+// supplied by a designer outside Redband. Only change this one pinned clip.
+priv fn revise_panel(mut p: Project, id: str, take: str) -> str {
+    let i = clip_index(p,id)
+    let j = asset_index(p,take)
+    if i == p.clips.len() || j == p.assets.len() || p.assets[j].kind != "image" {
+        return "Choose an existing panel and imported image."
+    }
+    let n = graph_index(p,p.clips[i].node)
+    if n == p.nodes.len() || p.nodes[n].kind != "image" || !p.nodes[n].takes.contains(p.clips[i].src) {
+        return "Choose a panel pinned to an image take."
+    }
+    if !p.nodes[n].takes.contains(take) { p.nodes[n].takes.push(take.clone()) }
+    p.nodes[n].selected = take.clone()
+    p.clips[i].src = take.clone()
+    check_clip(p,p.clips[i])
+}
+
+@derive(std.Json)
+priv struct PanelReview {
+    clip: str
+    start: u64
+    end: u64
+    take: str
+    artwork: str
+    recipe: str
+    preview: str
+    isolated: str
+}
+
+priv fn inspect_panels(p: Project, group: str) -> str {
+    if !valid(group) { return error("Choose a graphic group.") }
+    let entries: Vec<PanelReview> = []
+    let base = "redband://project/${p.id}/revisions/${p.revision}"
+    for c in p.clips {
+        if c.group != group { continue }
+        let t = c.at+c.duration/2
+        entries.push(PanelReview {
+            clip:c.id.clone(), start:c.at, end:c.at+c.duration, take:c.src.clone(),
+            artwork:"$base/assets/${c.src}", recipe:"$base/clips/${c.id}",
+            preview:frame_uri(p,t,"all"), isolated:frame_uri(p,t,"layer:${c.id}")
+        })
+    }
+    if entries.is_empty() { return error("No clips in this group.") }
+    entries.sort_by_key { e => e.start }
+    "{\"version\":1,\"revision\":${p.revision},\"group\":\"$group\",\"panels\":${std.json.encode(entries)}}"
+}

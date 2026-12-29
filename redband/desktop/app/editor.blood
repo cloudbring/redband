@@ -1,0 +1,96 @@
+namespace desk
+
+priv fn long_field(name: str) -> bool {
+    name == "Prompt" || name == "Image" || name == "Google" || name == "Video" ||
+        name == "Edit" || name == "Title" || name == "Edit title"
+}
+
+// Preserve byte offsets for multi-byte text and soft wrap at grapheme
+// boundaries. Line breaks typed with Shift+Return remain in the prompt.
+priv fn line_starts(text: str, limit: u64) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at:u64 = 0
+    let start:u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text,at)
+        if end <= at { break }
+        if text[at..end] == "\n" {
+            starts.push(end)
+            start = end
+        } else if end-start > limit && at > start {
+            starts.push(at)
+            start = at
+        }
+        at = end
+    }
+    move starts
+}
+
+priv fn line_for(lines: Vec<u64>, cursor: u64) -> u64 {
+    let row:u64 = 0
+    while row+1 < lines.len() && lines[row+1] <= cursor { row += 1 }
+    row
+}
+
+priv fn move_line(mut s: State, down: bool) {
+    let rows = line_starts(s.input,43)
+    let row = line_for(rows,s.cursor)
+    if down && row+1 == rows.len() { s.cursor = s.input.len()
+        return }
+    if !down && row == 0 { s.cursor = 0
+        return }
+    let next = if down { row+1 } else { row-1 }
+    let edge = if next+1 == rows.len() { s.input.len() } else { std.text.prev_grapheme(s.input,rows[next+1]) }
+    let target = rows[next]+(s.cursor-rows[row])
+    let at = rows[next]
+    while at < edge && at < target { at = std.text.next_grapheme(s.input,at) }
+    s.cursor = at
+}
+
+priv fn detail_lines(mut lines: Vec<str>, value: str) {
+    let offsets = line_starts(value,31)
+    for i in 0..offsets.len() {
+        let end = if i+1 < offsets.len() { offsets[i+1] } else { value.len() }
+        lines.push(value[offsets[i]..end].clone())
+    }
+}
+
+priv fn prompt_editor(c: u64, mut s: State) needs { Native } {
+    let x = s.w/2-310
+    let y = s.h/2-213
+    box(c,x,y,620,426,EDGE,14)
+    box(c,x+1,y+1,618,424,PANEL,13)
+    let heading = match s.modal {
+        "Image" => "Image   /   OpenAI"
+        "Google" => "Image   /   Google"
+        "Video" => "Video   /   Kling"
+        _ => s.modal.clone()
+    }
+    label(c,x+24,y+21,490,heading,FG,18,true)
+    button(c,mut s,"Cancel",x+527,y+17,68,"Close",HOVER)
+    let note = if s.modal == "Edit title" { "Changes every clip that uses this title." }
+        else if s.connect != "" { "New input    ${s.connect}" } else { "Shift + Return for a new line. Return to apply." }
+    label(c,x+24,y+61,555,note,QUIET)
+    box(c,x+23,y+98,574,251,ACCENT,7)
+    box(c,x+24,y+99,572,249,BG,6)
+    if s.all { box(c,x+30,y+105,560,237,0x35466c,4) }
+    let rows = line_starts(s.input,43)
+    let row = line_for(rows,s.cursor)
+    let first = if row >= 9 { row-9 } else { 0 }
+    for i in 0..10 {
+        let k = first+i
+        if k >= rows.len() { break }
+        let start = rows[k]
+        let end = if k+1 == rows.len() { s.input.len() } else { rows[k+1] }
+        let value = if row == k { "${s.input[start..s.cursor]}│${s.input[s.cursor..end]}" } else { s.input[start..end].clone() }
+        label(c,x+38,y+112+i.to_i64()*23,544,value,FG,14)
+    }
+    label(c,x+24,y+377,400,"Line ${row+1} of ${rows.len()}     ·     ${s.input.len()} bytes",QUIET,12)
+    button(c,mut s,"Apply",x+476,y+369,118,"Apply",FG)
+}
+
+test "UTF-8 prompt rows keep empty lines and the insertion point" {
+    let rows = line_starts("🚀ab\nx\n",5)
+    assert(rows == [0,5,7,9])
+    assert(line_for(rows,4) == 0 && line_for(rows,7) == 2)
+}

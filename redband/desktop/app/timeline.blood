@@ -3,11 +3,11 @@ namespace desk
 priv fn baseline(s: State) -> i64 { s.h - 272 }
 
 priv fn position(s: State, frame: u64) -> i64 {
-    126 + (frame.to_i64() - s.origin.to_i64()) * s.scale.to_i64()
+    126 + (frame.to_i64() - s.origin.to_i64()) * s.scale.to_i64()/s.units.to_i64()
 }
 
 priv fn frame_at(s: State, x: i64) -> u64 {
-    let f = s.origin.to_i64() + (x-126)/s.scale.to_i64()
+    let f = s.origin.to_i64() + (x-126)*s.units.to_i64()/s.scale.to_i64()
     if f < 0 { 0 } else if f > 100000000 { 100000000 } else { f.to_u64() }
 }
 
@@ -16,13 +16,13 @@ priv fn seek(mut s: State, frame: u64) {
     if frame != s.view.frame { s.image = "" }
     s.view.frame = frame
     if position(s,frame) >= s.w-20 || frame < s.origin {
-        let half = (s.w-146).to_u64()/s.scale/2
+        let half = (s.w-146).to_u64()*s.units/s.scale/2
         s.origin = if frame > half { frame-half } else { 0 }
     }
 }
 
 priv fn inspector(c: u64, mut s: State, top: i64) needs { Native } {
-    let x = s.w-283
+    let x = if s.w <= 1100 { s.w-258 } else { s.w-283 }
     label(c,x,77,240,"Inspector",FG,15,true)
     let i = clip(s)
     if i == s.p.clips.len() {
@@ -39,8 +39,18 @@ priv fn inspector(c: u64, mut s: State, top: i64) needs { Native } {
         button(c,mut s,"Fades",x+121,230,116,"Fades")
         button(c,mut s,"Group",x,268,116,"Group")
         button(c,mut s,"Remove",x+121,268,116,"Remove")
-        if top > 348 {
-            label(c,x,314,250,"Fade    ${item.fade_in} in    ${item.fade_out} out",QUIET)
+        button(c,mut s,"Inspector Transform",x,306,116,"Transform")
+        button(c,mut s,"Inspector Keyframe",x+121,306,116,"◇ Keyframe")
+        if item.node != "" {
+            button(c,mut s,"Inspector Source",x+125,70,116,"Source node")
+        } else {
+            for a in s.p.assets {
+                if a.id == item.src && a.kind == "title" { button(c,mut s,"Inspector Title",x+125,70,116,"Edit title") }
+            }
+        }
+        if top > 386 { label(c,x,349,250,"Fade    ${item.fade_in} in    ${item.fade_out} out",QUIET) }
+        if top > 420 {
+            label(c,x,378,250,"Opacity   ${item.opacity}%    ·    ${item.motion.len()} keyframes",QUIET)
         }
     }
 }
@@ -52,10 +62,25 @@ priv fn tracks(c: u64, mut s: State, top: i64) needs { Native } {
         button(c,mut s,name,x,top+9,75,name)
         x += 80
     }
-    label(c,s.w-266,top+16,234,"Frame ${s.view.frame}    ·    Track ${s.track}",FG,13,true)
+    button(c,mut s,"Zoom fit",x,top+9,54,"Fit")
+    button(c,mut s,"In",x+59,top+9,37,"In")
+    button(c,mut s,"Out",x+101,top+9,46,"Out")
+    button(c,mut s,"Clear",x+152,top+9,59,"Clear")
+    button(c,mut s,"Jump",s.w-154,top+9,130,"Frame ${s.view.frame}",HOVER)
+    if s.w > 1150 {
+        let range = selection_range(s)
+        label(c,814,top+16,s.w-982,if range == "" { "Track ${s.track}" } else { "Export  $range" },SOFT)
+    }
     box(c,8,top+48,s.w-16,1,HOVER)
     target(mut s,"ruler",126,top+49,s.w-138,29)
-    let step = (96/s.scale)
+    if selection_range(s) != "" {
+        let start = position(s,s.mark_in)
+        let end = position(s,if s.mark_out == 0 { timeline_end(s) } else { s.mark_out })
+        if start < 126 { start = 126 }
+        if end > s.w-16 { end = s.w-16 }
+        box(c,start,top+49,end-start,26,0x303656)
+    }
+    let step = 96*s.units/s.scale
     let frame = s.origin
     while position(s,frame) < s.w-18 {
         label(c,position(s,frame),top+55,75,"$frame",QUIET,11)
@@ -85,7 +110,12 @@ priv fn tracks(c: u64, mut s: State, top: i64) needs { Native } {
         box(c,left,row,w,35,if s.view.selected == item.id || s.focus == name { ACCENT } else if s.hover == name { QUIET } else { EDGE },6)
         box(c,left+1,row+1,w-2,33,shade,5)
         label(c,left+8,row+8,w-16,item.src,FG,12,true)
-        if w > 26 { target(mut s,"end ${item.id}",right-7,row,7,35) }
+        for key in item.motion {
+            if key.at < 0 || key.at >= item.duration.to_i64() { continue }
+            let screen_x = position(s,item.at+key.at.to_u64())
+            if screen_x >= left && screen_x+5 <= right { box(c,screen_x,row+28,5,5,PEACH,2) }
+        }
+        if w > 26 && end == right { target(mut s,"end ${item.id}",right-7,row,7,35) }
     }
     let cursor = position(s,s.view.frame)
     if cursor >= 126 && cursor < s.w-15 {
@@ -101,23 +131,37 @@ priv fn video(c: u64, mut s: State) needs { Native } {
     button(c,mut s,"undo",s.w-292,11,62,"Undo")
     button(c,mut s,"redo",s.w-224,11,60,"Redo")
     button(c,mut s,"Export",s.w-156,11,144,"Export video   ↗",FG)
-    box(c,8,54,248,top-64,FACE,10)
+    let left:i64 = if s.w <= 1100 { 200 } else { 248 }
+    let right:i64 = if s.w <= 1100 { 260 } else { 292 }
+    let stage = left+18
+    box(c,8,54,left,top-64,FACE,10)
     label(c,25,76,96,"Media",FG,15,true)
-    button(c,mut s,"Import",145,68,90,"+ Import")
-    button(c,mut s,"Title",24,113,210,"+ Add title",HOVER)
-    media(c,mut s,24,155,210,top-20)
-    box(c,266,54,s.w-576,top-115,FACE,10)
-    let w = s.w-600
+    button(c,mut s,"Import",left-103,68,90,"+ Import")
+    button(c,mut s,"Title",24,113,left-38,"+ Add title",HOVER)
+    media(c,mut s,24,155,left-38,top-20)
+    box(c,stage,54,s.w-left-right-36,top-115,FACE,10)
+    let w = s.w-left-right-60
     let h = top-140
-    box(c,278,66,w,h,0)
-    if !picture(c,s.image,278,66,w,h) {
-        label(c,296,81,w-38,"Use Preview to render this frame.",QUIET)
+    box(c,stage+12,66,w,h,0)
+    if !picture(c,mut s.thumbs,s.image,stage+12,66,w,h) {
+        let msg = if s.p.clips.is_empty() { "Add media or a title to start editing." }
+            else if s.view.frame >= timeline_end(s) { "Move the playhead into the edit." }
+            else if !s.pending.is_empty() || s.attempted != preview_key(s) { "Loading frame ${s.view.frame}…" }
+            else { "Choose Preview to retry." }
+        label(c,stage+30,81,w-38,msg,QUIET)
     }
-    button(c,mut s,"prev",266,top-50,34,"‹")
-    button(c,mut s,"next",305,top-50,34,"›")
-    button(c,mut s,"Preview",344,top-50,82,"Preview")
-    button(c,mut s,"Play",432,top-50,104,"Play export")
-    box(c,s.w-300,54,292,top-64,FACE,10)
+    button(c,mut s,"prev",stage,top-50,34,"‹")
+    button(c,mut s,"next",stage+39,top-50,34,"›")
+    button(c,mut s,"Preview",stage+78,top-50,82,"Preview")
+    button(c,mut s,"Review",stage+166,top-50,94,"▷ Play 5s",FG)
+    if s.w >= 1180 && s.movie != "" { button(c,mut s,"Play",531,top-50,108,"Play export") }
+    let x = if s.w < 1060 { s.w-513 } else { s.w-529 }
+    for item in ["All","Layer","Group"] {
+        let active = if read_scope(s) == "all" { item == "All" } else { item == s.scope }
+        button(c,mut s,"Scope $item",x,if s.w < 1060 { 11 } else { top-50 },65,item,if active { HOVER } else { FACE })
+        x += 68
+    }
+    box(c,s.w-right-8,54,right,top-64,FACE,10)
     inspector(c,mut s,top)
     tracks(c,mut s,top)
 }

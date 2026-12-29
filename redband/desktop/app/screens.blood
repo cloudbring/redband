@@ -17,8 +17,8 @@ priv fn media(c: u64, mut s: State, x: i64, y: i64, w: i64, bottom: i64) needs {
         if s.focus == name { box(c,x,at,3,48,ACCENT) }
         let color = if a.audio && a.kind == "audio" { GREEN } else if a.kind == "image" { BLUE } else { PINK }
         box(c,x+10,at+9,34,30,EDGE,4)
-        if !a.path.ends_with(".png") || !picture(c,a.path,x+10,at+9,34,30) {
-            label(c,x+19,at+15,21,if a.kind == "audio" { "♫" } else { "▸" },color,15)
+        if !a.path.ends_with(".png") || !picture(c,mut s.thumbs,a.path,x+10,at+9,34,30) {
+            label(c,x+19,at+15,21,if a.kind == "audio" { "♫" } else if a.kind == "title" { "T" } else { "▸" },color,15)
         }
         label(c,x+56,at+6,w-64,a.id,FG)
         label(c,x+56,at+25,w-64,if a.frames == 0 { a.kind.clone() } else { "${a.kind}    ${a.frames} fr" },QUIET,11)
@@ -45,6 +45,9 @@ priv fn sidebar(c: u64, mut s: State) needs { Native } {
     label(c,22,261,157,"Project",QUIET,12)
     label(c,22,291,188,s.p.id,FG,14,true)
     label(c,22,316,189,"Revision ${s.p.revision}  ·  Local",QUIET,12)
+    if s.h >= 720 || s.view.screen != "Canvas" {
+        button(c,mut s,"go Usage",12,s.h-96,208,"◷     Usage",if s.view.screen == "Usage" { HOVER } else { BG },36)
+    }
     button(c,mut s,"go Settings",12,s.h-57,208,"⚙     Settings",if s.view.screen == "Settings" { HOVER } else { BG },36)
     box(c,232,8,s.w-240,s.h-16,FACE,12)
     label(c,254,25,s.w-693,"${s.p.id}    /    ${s.view.screen}",FG,14,true)
@@ -59,11 +62,9 @@ priv fn workspace(c: u64, mut s: State) needs { Native } {
     sidebar(c,mut s)
     match s.view.screen {
         "Canvas" => canvas(c,mut s)
-        "Library" => {
-            label(c,267,100,300,"Library",FG,24,true)
-            label(c,267,144,580,"Select an image to reference it, or a video to open the timeline.",QUIET)
-            media(c,mut s,267,186,s.w-318,s.h-34)
-        }
+        "Usage" => usage(c,mut s)
+        "Agents" => agents(c,mut s)
+        "Library" => library(c,mut s)
         "Settings" => {
             label(c,267,100,300,"Settings",FG,24,true)
             label(c,267,164,245,"API keys",FG,16,true)
@@ -75,6 +76,8 @@ priv fn workspace(c: u64, mut s: State) needs { Native } {
                 y += 62
             }
             label(c,267,y+16,s.w-324,"Manage credentials in the native broker. Never paste a key into a prompt.",SOFT)
+            button(c,mut s,"open Usage",267,y+58,200,"Usage and pending runs")
+            button(c,mut s,"open Agents",478,y+58,200,"Agents and access")
         }
         _ => {
             label(c,267,96,380,"Create",FG,24,true)
@@ -102,16 +105,28 @@ priv fn sheet(c: u64, mut s: State) needs { Native } {
     s.hits.clear()
     Native.color(c,0.0,0.0,0.0,0.6)
     Native.paint(c)
+    if long_field(s.modal) { prompt_editor(c,mut s)
+        return }
     let x = s.w/2-228
     let y = s.h/2-151
     box(c,x,y,456,302,EDGE,14)
     box(c,x+1,y+1,454,300,PANEL,13)
     label(c,x+24,y+21,337,s.modal,FG,18,true)
     button(c,mut s,"Cancel",x+368,y+17,68,"Close",HOVER)
+    if s.modal == "Revoke access" { revoke_sheet(c,mut s,x,y)
+        return }
     if s.modal == "Export" {
         label(c,x+24,y+70,404,"MP4     ·     ${s.p.width} × ${s.p.height}     ·     ${s.p.rate}/${s.p.denominator} fps",FG)
-        label(c,x+24,y+110,404,"Revision ${s.p.revision}    /    Entire timeline",QUIET)
+        let range = selection_range(s)
+        let context = if range == "" { "Entire timeline" } else { "Frames $range   ·   end excluded" }
+        label(c,x+24,y+110,404,"Revision ${s.p.revision}    /    $context",QUIET)
         label(c,x+24,y+141,404,"File name without extension",SOFT)
+    } else if s.modal == "Next node" {
+        label(c,x+24,y+74,408,"Connect ${s.connect} to a new node",SOFT)
+        button(c,mut s,"nextNode Image",x+24,y+121,408,"Image    ·    OpenAI",HOVER,42)
+        button(c,mut s,"nextNode Google",x+24,y+170,408,"Image    ·    Google",HOVER,42)
+        button(c,mut s,"nextNode Video",x+24,y+219,408,"Video    ·    Kling",HOVER,42)
+        return
     } else if s.modal == "Confirm" {
         label(c,x+24,y+73,404,"Offline generation   ·   Limit ${s.cents} cents",FG)
         for i in 0..5 {
@@ -127,21 +142,33 @@ priv fn sheet(c: u64, mut s: State) needs { Native } {
             if n.takes.is_empty() { label(c,x+24,y+80,404,"No takes yet. Run this node first.",QUIET) }
             for k in 0..n.takes.len() {
                 if k.to_i64() < s.scroll { continue }
-                let at = y+68+(k.to_i64()-s.scroll)*36
-                if at > y+246 { break }
+                let at = y+68+(k.to_i64()-s.scroll)*66
+                if at > y+211 { break }
                 let id = n.takes[k]
-                button(c,mut s,"take $id",x+24,at,406,id,if id == n.selected { ACCENT } else { HOVER })
+                box(c,x+24,at,72,58,BG,6)
+                for a in s.p.assets {
+                    if a.id != id { continue }
+                    if !a.path.ends_with(".png") || !picture(c,mut s.thumbs,a.path,x+24,at,72,58) { label(c,x+31,at+19,66,a.kind,SOFT) }
+                }
+                button(c,mut s,"take $id",x+107,at,325,id,if id == n.selected { ACCENT } else { HOVER },58)
             }
         }
         return
+    } else if s.modal == "Transform" {
+        label(c,x+24,y+72,408,"X      Y      Width      Height      Opacity %",FG,14,true)
+        label(c,x+24,y+105,408,"Use even pixel values. Width and height of 0 fill the canvas.",SOFT)
+    } else if s.modal == "Keyframe" {
+        label(c,x+24,y+70,408,"X      Y      Scale %      Opacity %      Degrees      Ease",FG,13,true)
+        label(c,x+24,y+99,408,"Use linear, smooth or hold. Clear the field to remove.",SOFT)
+        label(c,x+24,y+126,408,"Frame ${s.view.frame}    ·    Values start at the preceding key",QUIET)
     } else if s.modal == "Search" {
-        label(c,x+24,y+75,408,"Home   Library   Canvas   Video   Settings   Import",SOFT)
-        label(c,x+24,y+104,408,"Undo   Redo   Export   Preview   Prompt   Title",SOFT)
+        label(c,x+24,y+75,408,"Home   Library   Canvas   Video   Settings   Usage   Agents",SOFT)
+        label(c,x+24,y+104,408,"Undo   Redo   Export   Preview   Prompt   Title   Import",SOFT)
         label(c,x+24,y+132,408,"Or enter a node ID to center it on the canvas.",QUIET)
     } else {
         label(c,x+24,y+77,406,"Press Return to apply, or Escape to cancel.",QUIET)
         if s.modal == "Pin to clip" { label(c,x+24,y+110,406,"Enter the destination clip ID. This replaces its source.",SOFT) }
-        if s.modal == "Group" { label(c,x+24,y+110,406,"Use the same name to group nodes. Clear to ungroup.",SOFT) }
+        if s.modal == "Group" { label(c,x+24,y+110,406,"Use a shared group name. Clear to ungroup.",SOFT) }
     }
     if s.modal != "Confirm" {
         box(c,x+23,y+167,410,43,ACCENT,7)

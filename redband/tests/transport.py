@@ -17,7 +17,7 @@ binary = str(Path(sys.argv[1]).resolve())
 
 def run(*args, token="", ok=True):
     result = subprocess.run(
-        [binary, *args], capture_output=True, text=True, timeout=10,
+        [binary, *args], capture_output=True, text=True, timeout=float(os.environ.get("RB_TEST_TIMEOUT", "10")),
         env={**os.environ, "REDBAND_TOKEN": token},
     )
     assert (result.returncode == 0) == ok, (args, result.returncode, result.stderr)
@@ -43,7 +43,7 @@ def stop(proc):
 
 def connect(path):
     client = socket.socket(socket.AF_UNIX)
-    client.settimeout(6)
+    client.settimeout(float(os.environ.get("RB_TEST_TIMEOUT", "6")))
     client.connect(str(path))
     return client
 

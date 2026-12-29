@@ -2,7 +2,7 @@ namespace rb
 
 pub fn catalog() -> str {
     let ops = transport_catalog()
-    "{\"version\":1,\"commands\":${std.json.encode(ops)},\"local\":[\"project.create ID [RATE DEN WIDTH HEIGHT]\",\"project.recover REVISION\",\"batch.file PATH\",\"grant RIGHTS\",\"revoke ID\",\"serve\",\"mcp\",\"call\",\"node.quote ID [new]\",\"node.confirm QUOTE MAX_CENTS\",\"node.poll QUOTE\",\"node.cancel QUOTE\",\"node.deny QUOTE\",\"render FRAME SCOPE --raw\"]}"
+    "{\"version\":1,\"commands\":${std.json.encode(ops)},\"local\":[\"project.create ID [RATE DEN WIDTH HEIGHT]\",\"project.recover REVISION\",\"batch.file PATH\",\"grant.list\",\"grant RIGHTS\",\"revoke ID\",\"serve\",\"mcp\",\"call\",\"node.quote ID [new]\",\"node.confirm QUOTE MAX_CENTS [accept-variable-provider-bill]\",\"node.reconcile QUOTE poll|settle [ACTUAL_CENTS]\",\"node.poll QUOTE\",\"node.cancel QUOTE\",\"node.deny QUOTE\",\"render FRAME SCOPE --raw\"]}"
 }
 
 priv fn describe_command(a: Vec<str>) -> str {

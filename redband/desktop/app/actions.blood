@@ -3,9 +3,12 @@ namespace desk
 priv fn go(mut s: State, name: str) {
     if valid_screen(name) {
         s.view.screen = name.clone()
+        s.picks.clear()
         s.scroll = 0
         s.focus = ""
         s.wire = ""
+        s.attempted = ""
+        s.scope = "All"
         s.status = ""
     }
 }
@@ -24,23 +27,48 @@ priv fn add_node(mut s: State, kind: str, value: str) needs { std.sys.Process } 
     let id = "n${s.p.revision+1}"
     let x = (278-s.pan_x)*100/s.view.zoom.to_i64() + (s.p.nodes.len()%3).to_i64()*262
     let y = (134-s.pan_y)*100/s.view.zoom.to_i64() + (s.p.nodes.len()/3%3).to_i64()*193
-    if apply(mut s,["node.create",id.clone(),kind.clone(),value.clone(),"$x","$y"]) {
+    let creating: Vec<str> = ["node.create",id.clone(),kind.clone(),value.clone(),"$x","$y"]
+    if s.connect != "" {
+        creating[4] = "${s.drop_x}"
+        creating[5] = "${s.drop_y}"
+        let commands: Vec<Vec<str>> = [creating.clone(),["node.connect",s.connect.clone(),id.clone()]]
+        creating = ["batch",std.json.encode(commands)]
+    }
+    if apply(mut s,creating) {
+        s.connect = ""
         go(mut s,"Canvas")
         s.view.selected = move id
     }
 }
 
-priv fn add_clip(mut s: State, asset: str) needs { std.sys.Process } {
+// An optional title or graph pin belongs to the same undo step as the
+// placement. clip.add rejects an ID collision instead of replacing a clip.
+priv fn add_clip(mut s: State, asset: str, node: str = "", title: str = "") needs { std.sys.Process } {
     let id = "c${s.p.revision+1}"
     let frames = s.p.rate*4/s.p.denominator
     for a in s.p.assets {
-        if a.id == asset && a.frames != 0 { frames = a.frames }
+        if a.id != asset { continue }
+        if title != "" { s.status = "Title ID already exists. Rename the existing asset first."
+            return }
+        if a.frames != 0 { frames = a.frames }
     }
     let frame = s.view.frame
     let track = s.track
-    if apply(mut s,["clip.add",id.clone(),asset.clone(),"$track","$frame","$frames"]) {
+    for c in s.p.clips {
+        if c.track == track && c.at < frame+frames && c.at+c.duration > frame {
+            s.status = "Choose a free track or move the playhead past the existing clip."
+            return
+        }
+    }
+    let commands: Vec<Vec<str>> = []
+    if title != "" { commands.push(["asset.title",asset.clone(),title.clone()]) }
+    commands.push(["clip.add",id.clone(),asset.clone(),"$track","$frame","$frames"])
+    if node != "" { commands.push(["node.pin",node.clone(),id.clone(),asset.clone()]) }
+    if apply(mut s,["batch",std.json.encode(commands)]) {
+        if s.view.screen != "Video" { go(mut s,"Video") }
         s.view.selected = move id
-        seek(mut s,frame+frames)
+        s.scope = "All"
+        seek(mut s,frame)
     }
 }
 
@@ -57,34 +85,48 @@ priv fn ingest(mut s: State, path: str) needs { std.sys.Process } {
 
 priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.Env } {
     let name = s.modal.clone()
-    let value = s.input.trim()
+    let value = if long_field(s.modal) { s.input.clone() } else { s.input.trim().clone() }
     let id = s.view.selected.clone()
     let i = clip(s)
     s.status = ""
     if name == "Search" { modal(mut s,"","") }
     match name {
+        "Find media" => { s.query = value.clone() }
         "New project" => { let _ = apply(mut s,["project.create",value.clone()]) }
         "Prompt" | "Image" | "Google" | "Video" => add_node(mut s,name.lower(),value)
         "Edit" => { let _ = apply(mut s,["node.set",id.clone(),value.clone()]) }
         "Pin to clip" => { let _ = apply(mut s,["node.pin",id.clone(),value.clone()]) }
         "Group" => {
-            let op = if s.view.screen == "Video" { "clip.group" } else { "node.group" }
-            let _ = apply(mut s,[op,id.clone(),value.clone()])
+            if s.view.screen == "Video" { let _ = apply(mut s,["clip.group",id.clone(),value.clone()]) }
+            else { batch_nodes(mut s,"Group",0,0,value) }
         }
-        "Export" => { schedule(mut s,["export",value.clone()]) }
+        "Export" => {
+            let span = selection_range(s)
+            if span == "" { schedule(mut s,["export",value.clone()]) }
+            else { schedule(mut s,["export",value.clone(),span]) }
+        }
+        "Go to frame" => {
+            let f = std.num.parse_u64(value) ?? 100000001
+            if f > 100000000 { s.status = "Enter a frame number between 0 and 100000000." }
+            else { seek(mut s,f) }
+        }
         "Title" => {
             let title = "title${s.p.revision+1}"
-            if apply(mut s,["asset.title",title.clone(),value.clone()]) { add_clip(mut s,title) }
+            if value.trim() == "" { s.status = "Enter title text." }
+            else { add_clip(mut s,title,"",value) }
         }
         "Confirm" => {
             let key = s.quote.clone()
             let amount = s.cents
             if s.pretend && key != "" && apply(mut s,["node.confirm",key.clone(),"$amount"]) {
-                s.status = "Confirmed offline. Poll to update a pending job."
+                let job = std.json.decode<Result>(command(s.bin,["node.status",key.clone()])) ?? Result {}
+                let state = if job.state != "" { job.state.clone() } else { "Check Usage for the result." }
+                if state != "pending" { s.quote = "" }
+                s.status = "Confirmed offline. $state"
             }
         }
         "Search" => {
-            for action in ["Home","Video","Library","Canvas","Settings","Preview","Import","undo","redo","Export","Title","Prompt"] {
+            for action in ["Home","Video","Library","Canvas","Settings","Usage","Agents","Preview","Import","undo","redo","Export","Title","Prompt"] {
                 if action.lower() == value.lower() {
                     if valid_screen(action) { go(mut s,action) } else { activate(mut s,action) }
                     return
@@ -103,7 +145,16 @@ priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.En
         _ if i < s.p.clips.len() => {
             let item = s.p.clips[i].clone()
             let fields = value.split_whitespace()
-            if name == "Volume" {
+            if name == "Keyframe" || name == "Transform" {
+                if name == "Keyframe" && (s.view.frame < item.at || s.view.frame >= item.at+item.duration) {
+                    s.status = "The clip changed. Close this dialog and select a frame inside the clip."
+                    return
+                }
+                s.status = if name == "Transform" { set_box(mut item,value) }
+                    else { upsert_key(mut item,s.view.frame.to_i64()-item.at.to_i64(),value) }
+                if s.status == "" { let _ = apply(mut s,["clip.put",std.json.encode(item)]) }
+            } else if name == "Edit title" { let _ = apply(mut s,["asset.title",item.src.clone(),value.clone()]) }
+            else if name == "Volume" {
                 let _ = apply(mut s,["clip.audio",id.clone(),value.clone(),"${item.fade_in}","${item.fade_out}"])
             } else if fields.len() != 2 { s.status = "Enter two numbers separated by a space." }
             else if name.starts_with("Fades") {
@@ -116,7 +167,7 @@ priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.En
         _ => { s.status = "Select the clip again." }
     }
     if name == "Search" { return }
-    if s.status == "" || (name == "Export" && s.status.starts_with("Exporting")) || (name == "Confirm" && s.status.starts_with("Confirmed")) {
+    if s.status == "" || (name == "Export" && (s.status.starts_with("Exporting") || s.status.starts_with("Queued"))) || (name == "Confirm" && s.status.starts_with("Confirmed")) {
         let notice = s.status.clone()
         modal(mut s,"","")
         s.status = move notice
@@ -128,7 +179,7 @@ priv fn submit(mut s: State) needs { std.sys.Process, Native, Picker, std.sys.En
 priv fn zoom(mut s: State, step: i64, x: i64, y: i64) {
     let old = s.view.zoom.to_i64()
     let next = if step == 0 { 100 } else { old+step }
-    if next < 25 || next > 200 { return }
+    if next < 5 || next > 200 { return }
     s.pan_x = x - (x-s.pan_x)*next/old
     s.pan_y = y - (y-s.pan_y)*next/old
     s.view.zoom = next.to_u64()
@@ -148,8 +199,15 @@ priv fn activate(mut s: State, name: str) needs { std.sys.Process, Native, Picke
             if s.modal == "Confirm" {
                 let quote = s.quote.clone()
                 let _ = apply(mut s,["node.deny",quote])
+                s.quote = ""
             }
+            s.connect = ""
+            s.revoke = ""
             modal(mut s,"","")
+        } else if s.modal == "Revoke access" {
+            if name == "ApproveRevoke" { revoke_access(mut s) }
+        } else if s.modal == "Next node" {
+            if verb == "nextNode" { modal(mut s,arg,"") }
         } else if name == "Apply" { submit(mut s) }
         else if verb == "take" {
             modal(mut s,"","")
@@ -159,18 +217,72 @@ priv fn activate(mut s: State, name: str) needs { std.sys.Process, Native, Picke
     }
     match verb {
         "go" | "open" => go(mut s,arg)
+        "Access" | "Activity" => { s.activity = verb == "Activity"
+            s.scroll = 0 }
+        "Revoke" if arg.len() == 64 => {
+            s.revoke = arg.clone()
+            modal(mut s,"Revoke access","")
+        }
+        "Find" => { let query = s.query.clone()
+            modal(mut s,"Find media",query) }
+        "Filter" => { s.filter = arg.clone()
+            s.scroll = 0 }
+        "Refresh" => { s.jobs_ready = false
+            s.access_ready = false
+            s.status = "" }
+        "PollJob" | "CancelJob" | "JumpNode" => job_action(mut s,verb,arg)
         "Import" => ingest(mut s,pick())
         "undo" | "redo" => { let _ = apply(mut s,[verb.clone()]) }
         "Search" | "Title" | "Prompt" => modal(mut s,verb,"")
         "Export" => modal(mut s,"Export","edit-r$rev")
+        "Fit" => fit_nodes(mut s,false)
+        "Focus" => fit_nodes(mut s,true)
+        "Members" => select_nodes(mut s,true)
+        "Reveal" => reveal_clip(mut s)
+        "Place" if index < s.p.nodes.len() => {
+            let asset = s.p.nodes[index].selected.clone()
+            if asset != "" { add_clip(mut s,asset,id) }
+        }
+        "Inspector" if i < s.p.clips.len() => {
+            let c = s.p.clips[i].clone()
+            match arg {
+                "Source" => source_node(mut s,c)
+                "Transform" => modal(mut s,"Transform","${c.x} ${c.y} ${c.width} ${c.height} ${c.opacity}")
+                "Keyframe" => edit_key(mut s,c)
+                "Title" => {
+                    let text = ""
+                    for a in s.p.assets { if a.id == c.src { text = a.text.clone() } }
+                    modal(mut s,"Edit title",text)
+                }
+                _ => ()
+            }
+        }
+        "Duplicate" => batch_nodes(mut s,"Duplicate",36,36,"")
         "node" | "clip" | "end" => {
+            if verb != "node" || !picked(s,arg) { s.picks.clear() }
+            else if arg != s.view.selected {
+                // Make a picked node primary without losing its companions.
+                for k in 0..s.picks.len() {
+                    if s.picks[k] == arg { s.picks[k] = s.view.selected.clone()
+                        break }
+                }
+            }
             s.view.selected = arg.clone()
             if verb != "node" {
                 let j = clip(s)
                 if j < s.p.clips.len() { s.track = s.p.clips[j].track }
             }
         }
-        "out" => { s.wire = arg.clone() }
+        "out" => {
+            for n in s.p.nodes {
+                if n.id == arg && n.kind == "video" {
+                    s.status = "Add this take to the timeline. Video cannot feed another node."
+                    s.wire = ""
+                    return
+                }
+            }
+            s.wire = arg.clone()
+        }
         "in" => {
             if s.wire != "" {
                 let source = s.wire.clone()
@@ -212,7 +324,10 @@ priv fn activate(mut s: State, name: str) needs { std.sys.Process, Native, Picke
         }
         "Poll" => {
             let quote = s.quote.clone()
-            let _ = apply(mut s,["node.poll",quote])
+            if s.pretend && quote != "" {
+                let _ = apply(mut s,["node.poll",quote])
+                s.quote = ""
+            }
         }
         "more" | "less" | "reset" => {
             let center = (s.w+232)/2
@@ -224,17 +339,49 @@ priv fn activate(mut s: State, name: str) needs { std.sys.Process, Native, Picke
         "Earlier" => seek(mut s,if frame > 100 { frame-100 } else { 0 })
         "Later" => seek(mut s,frame+100)
         "Zoom" => {
-            if arg == "+" && s.scale < 64 { s.scale *= 2 }
-            if arg == "−" && s.scale > 1 { s.scale /= 2 }
+            if arg == "+" {
+                if s.units > 1 { s.units /= 2 } else if s.scale < 64 { s.scale *= 2 }
+            } else if arg == "−" {
+                if s.scale > 1 { s.scale /= 2 } else if s.units < 262144 { s.units *= 2 }
+            } else {
+                s.origin = 0
+                s.scale = 1
+                s.units = 1
+                let end = timeline_end(s)
+                while position(s,end) >= s.w-24 && s.units < 262144 { s.units *= 2 }
+                while end > 0 && position(s,end)*2-126 < s.w-24 && s.scale < 64 && s.units == 1 { s.scale *= 2 }
+            }
             seek(mut s,frame)
         }
-        "Preview" => { schedule(mut s,["render","$frame","all"]) }
+        "Jump" => modal(mut s,"Go to frame","$frame")
+        "In" => {
+            s.mark_in = frame
+            if s.mark_out <= frame { s.mark_out = 0 }
+        }
+        "Out" => {
+            s.mark_out = frame+1
+            if s.mark_in > frame { s.mark_in = 0 }
+        }
+        "Clear" => { s.mark_in = 0
+            s.mark_out = 0 }
+        "Scope" => {
+            if arg != "All" && i == s.p.clips.len() { s.status = "Select a clip to isolate."
+                return }
+            if arg == "Group" && s.p.clips[i].group == "" { s.status = "Choose a grouped clip."
+                return }
+            s.scope = arg.clone()
+            s.status = ""
+        }
+        "Preview" => { s.status = ""
+            request_frame(mut s) }
+        "Review" => play_range(mut s)
         "Play" => {
             let player = std.os.env("REDBAND_PLAYER") ?? ""
             if player == "" { s.status = "Set REDBAND_PLAYER to the native player path." }
             else if s.movie == "" { s.status = "Export the timeline before playing it." }
             else {
-                schedule(mut s,["play",player])
+                let movie = s.movie.clone()
+                schedule(mut s,["play",player,movie])
             }
         }
         "Split" | "Ripple" | "Snap" | "Remove" | "Move" | "Trim" | "Volume" | "Fades" | "Group" => {
