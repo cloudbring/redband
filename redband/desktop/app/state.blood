@@ -51,6 +51,7 @@ priv struct State {
     saved: str = ""
     hits: Vec<Hit> = []
     thumbs: Vec<Thumbnail> = []
+    backdrop: Backdrop = Backdrop {}
     w: i64 = 1280
     h: i64 = 800
     focus: str = ""

@@ -139,6 +139,7 @@ priv fn loop_window(mut s: State,r: u64,snapshot: str, first: u64) -> u8
     let output = std.fs_ops.TempFile.create("redband-render")?
     defer output.remove()
     defer release_thumbs(s.thumbs)
+    defer drop_backdrop(s.backdrop)
     let child: Option<std.sys.IoChild> = .None
     defer { if move child is .Some(active) { active.abort() } }
     loop {

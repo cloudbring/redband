@@ -33,7 +33,7 @@ priv fn press(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, Pic
 priv fn motion(mut s: State, x: i64, y: i64) {
     s.mx = x
     s.my = y
-    s.hover = hit(s,x,y)
+    s.hover = if s.drag == "pan" { "" } else { hit(s,x,y) }
     if s.drag == "pan" {
         s.pan_x += x-s.dx
         s.pan_y += y-s.dy
@@ -48,6 +48,8 @@ priv fn motion(mut s: State, x: i64, y: i64) {
 priv fn release(mut s: State, x: i64, y: i64) needs { std.sys.Process, Native, Picker, std.sys.Env } {
     let action = s.drag.clone()
     s.drag = ""
+    if action == "pan" { s.hover = hit(s,x,y)
+        return }
     if action.starts_with("asset ") {
         let top = baseline(s)+78
         if x >= 126 && x < s.w-15 && y >= top && y < top+176 {
