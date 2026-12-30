@@ -57,4 +57,12 @@ sh redband/desktop/tests/input.sh
 
 The first command captures seven screens at 1280 × 800, five compact views at 960 × 660 and a canvas with 500 nodes and 1,000 wires. The second is Linux-only. It creates a disposable Xvfb display, directs audio to a dummy device and sends native input. Both use synthetic media, pretend providers and a temporary home for access tests. Set the player path to include the five-second playback check.
 
+For a timed pan and pixel comparison, run the following on the capture fixture. Set the same engine environment as above. On Linux you can prefix the command with `xvfb-run -a`. The test builds an instrumented copy of the desktop in a temporary directory.
+
+```sh
+python3 redband/desktop/tests/pan.py /absolute/path/to/empty-output/scale
+```
+
+At 80 or more nodes, the canvas can reuse one padded image while panning up to 168 pixels. A 10-million-pixel limit bounds this image to 40 MB plus the separate thumbnail cache. Wider viewports fall back to drawing directly. Changing the revision, zoom, size or selection rebuilds the image. Hit targets are calculated at the current offset. The 95th percentile and the slowest refill are both useful when comparing machines.
+
 These checks exercise the implemented controls. Side-by-side visual review against every Fil dialog, state and platform remains open. The other Fil editors, including design, drawing, 3D, audio and decks, are outside this inventory.

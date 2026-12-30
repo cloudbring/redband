@@ -23,18 +23,30 @@ priv fn canvas_hit(mut s: State, name: str, x: i64, y: i64, w: i64, h: i64) {
     if left < x+w && top < y+h { target(mut s,name,left,top,x+w-left,y+h-top) }
 }
 
-priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64) needs { Native } {
+priv fn card_hits(mut s: State, width: i64, height: i64) {
+    for i in 0..s.p.nodes.len() {
+        let x = zx(s,s.p.nodes[i])
+        let y = zy(s,s.p.nodes[i])
+        if x+width < 222 || x > s.w || y+height < 60 || y > s.h { continue }
+        let id = s.p.nodes[i].id.clone()
+        canvas_hit(mut s,"node $id",x,y,width,height)
+        if width < 52 { continue }
+        canvas_hit(mut s,"in $id",x-10,y+height/2-10,20,20)
+        canvas_hit(mut s,"out $id",x+width-10,y+height/2-10,20,20)
+    }
+}
+
+priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64, pad: i64) needs { Native } {
+    let x = zx(s,s.p.nodes[i])
+    let y = zy(s,s.p.nodes[i])
+    if x+width < 222-pad || x > s.w+pad || y+height < 58-pad || y > s.h+pad { return }
     let n = s.p.nodes[i].clone()
-    let x = zx(s,n)
-    let y = zy(s,n)
-    if x+width < 224 || x > s.w || y+height < 60 || y > s.h { return }
     let selected = picked(s,n.id)
     let color = node_color(n.kind)
     let name = "node ${n.id}"
     let edge = if selected || s.focus == name { ACCENT } else if s.hover == name { QUIET } else { EDGE }
     box(c,x-2,y-2,width+4,height+4,edge,12)
     box(c,x,y,width,height,PANEL,10)
-    canvas_hit(mut s,name,x,y,width,height)
     if width < 52 { box(c,x+2,y+2,width-4,height-4,color,2)
         return }
     box(c,x+10,y+12,8,8,color,4)
@@ -63,23 +75,32 @@ priv fn card(c: u64, mut s: State, i: u64, width: i64, height: i64) needs { Nati
         let cx = if end { x+width } else { x }
         box(c,cx-7,y+height/2-7,14,14,BG,7)
         box(c,cx-5,y+height/2-5,10,10,if end { color } else { ACCENT },5)
-        let port = if end { "out" } else { "in" }
-        canvas_hit(mut s,"$port ${n.id}",cx-10,y+height/2-10,20,20)
     }
 }
 
-priv fn canvas(c: u64, mut s: State) needs { Native } {
-    let z = s.view.zoom.to_i64()
-    let w = 228*z/100
-    let h = 150*z/100
-    Native.save(c)
-    Native.rect(c,232.0,60.0,(s.w-240).to_f64(),(s.h-68).to_f64())
-    Native.clip(c)
-    let row = 60+s.pan_y%24
+// Cache one opaque graph backdrop. A modest border lets the user pan
+// without stroking every curve again. Rebuild actual hit targets every frame.
+priv struct Backdrop {
+    image: u64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    width: i64 = 0
+    height: i64 = 0
+    zoom: u64 = 0
+    revision: u64 = 0
+    selected: str = ""
+}
+
+priv fn drop_backdrop(b: Backdrop) needs { Native } {
+    if b.image != 0 { Native.free_surface(b.image) }
+}
+
+priv fn draw_graph(c: u64, mut s: State, w: i64, h: i64, pad: i64) needs { Native } {
+    let row = 60+s.pan_y%24-pad-24
     ink(c,EDGE)
-    while row < s.h {
-        let x = 232+s.pan_x%24
-        while x < s.w {
+    while row < s.h+pad {
+        let x = 232+s.pan_x%24-pad-24
+        while x < s.w+pad {
             Native.rect(c,x.to_f64(),row.to_f64(),1.5,1.5)
             x += 24
         }
@@ -96,12 +117,66 @@ priv fn canvas(c: u64, mut s: State) needs { Native } {
             let a = s.p.nodes[i]
             let ax = zx(s,a)+w
             let ay = zy(s,a)+h/2
-            if (ax < 232 && x < 232) || (ax > s.w && x > s.w) || (ay < 60 && y < 60) || (ay > s.h && y > s.h) { continue }
+            // Include both Bezier controls. A backwards connection can curve
+            // into view even when both ports lie beyond the same edge.
+            if (ax < 176-pad && x < 176-pad) || (ax > s.w+pad+56 && x > s.w+pad+56) ||
+                (ay < 58-pad && y < 58-pad) || (ay > s.h+pad && y > s.h+pad) { continue }
             wire(c,ax,ay,x,y,if n.id == s.view.selected { ACCENT } else { 0x686e84 })
         }
         if s.wire == n.id { wire(c,x+w,y,s.mx,s.my,ACCENT) }
     }
-    for i in 0..s.p.nodes.len() { card(c,mut s,i,w,h) }
+    for i in 0..s.p.nodes.len() { card(c,mut s,i,w,h,pad) }
+}
+
+priv fn backdrop(c: u64, mut s: State, w: i64, h: i64) needs { Native } {
+    // Keep a grid cell beyond the visible rectangle. Cairo's clipped
+    // stroke antialiasing can otherwise change at the edge of the surface.
+    let travel:i64 = 168
+    let pad = travel+24
+    let width = s.w-240+2*pad
+    let height = s.h-68+2*pad
+    // Allow the padded 3840 × 2160 viewport while bounding ARGB storage to 40 MB.
+    if s.p.nodes.len() < 80 || width*height > 10000000 || s.wire != "" ||
+        s.hover.starts_with("node ") || s.focus.starts_with("node ") || !s.picks.is_empty() {
+        draw_graph(c,mut s,w,h,0)
+        return
+    }
+    let b = s.backdrop
+    let dx = s.pan_x-b.x
+    let dy = s.pan_y-b.y
+    if b.image != 0 && b.revision == s.p.revision && b.selected == s.view.selected &&
+        b.width == width && b.height == height && b.zoom == s.view.zoom &&
+        dx >= -travel && dx <= travel && dy >= -travel && dy <= travel {
+        blit(c,b.image,232-pad+dx,60-pad+dy)
+        return
+    }
+    drop_backdrop(b)
+    s.backdrop = Backdrop {}
+    let img = Native.surface(0,width.to_i32(),height.to_i32())
+    if Native.width(img) == 0 {
+        Native.free_surface(img)
+        draw_graph(c,mut s,w,h,0)
+        return
+    }
+    let painter = Native.create(img)
+    box(painter,0,0,width,height,FACE)
+    Native.translate(painter,(pad-232).to_f64(),(pad-60).to_f64())
+    draw_graph(painter,mut s,w,h,pad)
+    Native.release(painter)
+    s.backdrop = Backdrop {image:img,x:s.pan_x,y:s.pan_y,width:width,height:height,
+        zoom:s.view.zoom,revision:s.p.revision,selected:s.view.selected.clone()}
+    blit(c,img,232-pad,60-pad)
+}
+
+priv fn canvas(c: u64, mut s: State) needs { Native } {
+    let z = s.view.zoom.to_i64()
+    let w = 228*z/100
+    let h = 150*z/100
+    Native.save(c)
+    Native.rect(c,232.0,60.0,(s.w-240).to_f64(),(s.h-68).to_f64())
+    Native.clip(c)
+    backdrop(c,mut s,w,h)
+    card_hits(mut s,w,h)
     if s.p.nodes.is_empty() {
         let center = (s.w+232)/2
         label(c,center-109,s.h/2-30,250,"Start with a prompt",FG,20,true)
