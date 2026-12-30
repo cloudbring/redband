@@ -60,19 +60,29 @@ priv fn credential(mode: str, provider: str) -> str needs { std.sys.Fs, std.sys.
     if provider == "google" { "x-goog-api-key: $key\n" } else { "Authorization: Bearer $key\n" }
 }
 
-priv fn broker_ready(mode: str, provider: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    mode == "pretend" || credential(mode,provider) != ""
+// New takes have a random intent in their ID. A binding is specific to
+// this one step and never goes into a portable quote, receipt or log.
+priv fn binding(s: Step, header: str) -> str {
+    if header == "" { return "" }
+    digest("redband-account-v1/${s.provider}/${s.take}/$header")
 }
 
-priv fn send_request(cmd: std.sys.Command, mode: str, provider: str) -> str
+priv fn account_binding(mode: str, s: Step) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if mode == "pretend" { return "pretend" }
+    binding(s,credential(mode,s.provider))
+}
+
+priv fn send_request(cmd: std.sys.Command, mode: str, s: Step, approved: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let header = credential(mode,provider)
-    if header == "" { return "" }
+    // Compare the exact header piped to curl. A second lookup after checking
+    // could switch accounts while the provider store is being updated.
+    let header = credential(mode,s.provider)
+    if header == "" || binding(s,header) != approved { return .None }
     let child = std.sys.spawn_stdin(cmd)?
     child.write_all(header) ?? { child.abort()
-        return "" }
+        return .Some("") }
     let result = child.close()?
-    if success(result) { result.stdout.clone() } else { "" }
+    if success(result) { .Some(result.stdout.clone()) } else { .Some("") }
 }
 
 // Fil's pricing model for a single 1024-square, low-quality OpenAI image,

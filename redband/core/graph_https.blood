@@ -17,7 +17,7 @@ priv fn service_root(mode: str, provider: str) -> str needs { std.sys.Env } {
 
 // System libcurl, no user curlrc, proxies, redirects or URL globbing.
 // Credentialed requests and unauthenticated media use separate processes.
-priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
+priv fn transfer(s: Step, route: str, body: str, media: bool, approved: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let mode = provider_mode()
     let root = service_root(mode,s.provider)
@@ -73,11 +73,17 @@ priv fn transfer(s: Step, route: str, body: str, media: bool) -> str
     let cmd = std.sys.Command {
         program:"/usr/bin/curl",args:move args,cwd:".",env:.Some([]),stdout:.Capture,stderr:.Null,timeout_ns:310000000000
     }
-    let response = send_request(cmd,mode,s.provider)?
+    let .Some(response) = send_request(cmd,mode,s,approved)? else { return "credential-changed" }
     if response.len() < 3 { return "" }
     let start = response.len()-3
     let status = number(response[start..])
-    if status >= 200 && status < 300 { return response[0..start].clone() }
+    if status >= 200 && status < 300 {
+        // All three APIs return objects. A malformed reply must never be
+        // confused with a local refusal or a definite HTTP rejection.
+        let payload = response[0..start].trim()
+        if !payload.starts_with("{") { return "" }
+        return payload.clone()
+    }
     // The provider rejected the POST before accepting work. Never persist
     // response text, which may include request details or credentials.
     if status >= 400 && status < 500 && status != 408 { return "rejected" }
@@ -188,13 +194,14 @@ priv fn video_result(value: std.json.Value) -> str {
     ""
 }
 
-priv fn provider_https(p: Project, s: Step, mut task: str, polling: bool, mut billed: u64) -> str
+priv fn provider_https(p: Project, s: Step, approved: str, mut task: str, polling: bool, mut billed: u64) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     if polling && (!valid(task) || s.provider != "kling") { return "check-run" }
     let route = if polling { "tasks?task_ids=$task" } else { submission_route(s) }
     let body = if polling { "" } else { request_body(p,s,false)? }
     if !polling && body == "" { return "failed" }
-    let response = transfer(s,route,body,false)?
+    let response = transfer(s,route,body,false,approved)?
+    if response == "credential-changed" { return "credential-changed" }
     let uncertain = if polling { "pending" } else { "check-run" }
     if response == "rejected" { return if polling { "pending" } else { "failed" } }
     let value = std.json.Value.parse(response) ?? { return uncertain }
@@ -218,7 +225,7 @@ priv fn provider_https(p: Project, s: Step, mut task: str, polling: bool, mut bi
         let local = provider_mode() == "loopback"
         if (local && url != "/results/$task.mp4") || (!local && !url.starts_with("https://v1.klingai.com/")) { return "check-run" }
         let result = if local { "results/$task.mp4" } else { url.clone() }
-        if transfer(s,result,"",true)? != "ok" { return "pending" }
+        if transfer(s,result,"",true,"")? != "ok" { return "pending" }
     } else {
         let data = if s.provider == "openai" { json_field(value,"data.0.b64_json") } else { google_image(value) }
         if data.is_empty() { return "check-run" }

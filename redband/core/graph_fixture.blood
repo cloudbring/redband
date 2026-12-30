@@ -1,7 +1,7 @@
 namespace rb
-priv fn dispatch_provider(p: Project, s: Step, mut task: str, polling: bool, mut billed: u64) -> str
+priv fn dispatch_provider(p: Project, s: Step, approved: str, mut task: str, polling: bool, mut billed: u64) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
-    if provider_mode() == "loopback" || provider_mode() == "personal" { return provider_https(p,s,mut task,polling,mut billed)? }
+    if provider_mode() == "loopback" || provider_mode() == "personal" { return provider_https(p,s,approved,mut task,polling,mut billed)? }
     if provider_mode() != "pretend" { return "failed" }
     if s.provider == "kling" && !polling {
         task = s.take.clone()

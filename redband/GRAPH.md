@@ -36,7 +36,7 @@ Pass the returned `id` and `max_cents` to `rb node.confirm ID CENTS`. Any projec
 | `node.compare ID TAKE_A TAKE_B`, `node.select ID TAKE` | Inspect both assets or choose the preferred take. Existing clips retain their original source. |
 | `node.pin ID CLIP [TAKE]` | Replace an existing clip with the selected or named take. A shorter replacement requires a trim first. Use `undo` and `redo` for the same history as timeline edits. |
 | `node.cancel QUOTE_ID` | Detach a pending request locally. A remote request may still complete and incur charges. |
-| `node.reconcile QUOTE_ID poll` | Resume checking a detached or uncertain video task with a known ID. This never submits a new generation. |
+| `node.reconcile QUOTE_ID poll` | Resume checking a detached or uncertain video task with a known ID and its original credential. This never submits a new generation. |
 | `node.reconcile QUOTE_ID settle ACTUAL_CENTS` | After checking the provider, close an uncertain, detached or unimportable result. Supply the charge for that one step, including zero if unbilled. This releases the remaining local hold and records an owner settlement. It cannot change the provider bill or fetch a result later. |
 
 The CLI schedules one step at a time in dependency order. Completed takes and their recovery records live in the project under `media/` and `jobs/`. Back up both. There is no automatic purge or paid regeneration. Unrelated branches remain untouched. The project writer stays locked during synchronous generation.
@@ -53,6 +53,10 @@ An interrupted POST, a timeout or an ambiguous server response leaves the submit
 
 The broker uses an account named `openai`, `google` or `kling` in macOS Keychain under service `com.cloudbring.redband`. On Linux it uses Secret Service through `/usr/bin/secret-tool` with attributes `application=com.cloudbring.redband` and `provider=NAME`. An explicitly configured `REDBAND_CREDENTIAL_DIR` overrides the store for headless use. Supply one private file per provider named `NAME.key` with mode 0600 in an absolute directory with mode 0700 outside the project. Supply only the raw key. Keep secrets out of project files, prompts, environment variables and command arguments.
 
+A quote binds every uncached step to its provider credential. Redband stores a private, per-quote check under the owner's `~/.redband` directory. The project and CLI never include the keys or their fingerprints. Changing a key before confirmation invalidates the quote, including when that key belongs to a later step. A key change during generation stops the affected request before sending it. Check `node.status` for `credential-changed`. Completed takes and charges remain, and Redband releases the unused hold. Request a fresh quote for the remaining steps.
+
+A submitted video can still incur charges. Restore its original credential before polling. If the original credential or local receipt is unavailable, including for older jobs created before account checks, verify the bill with the provider. Use `node.cancel` on a pending job and `node.reconcile QUOTE_ID settle ACTUAL_CENTS` to close its local hold without another submission.
+
 Personal generation requires `REDBAND_PERSONAL=1` with `REDBAND_PRETEND` completely unset. Inspect `node.quote` before authorizing. A paid run requires a direct local `node.confirm ID CENTS accept-variable-provider-bill`. **The hold is an estimate. Provider billing can exceed it.** Do not authorize if you need a hard spending limit. When a step exceeds the estimate, subsequent paid work stops. `node.status` reports the remaining reservation, settled cents and a count of steps with estimated settlement because billing data was absent. The receipt is local bookkeeping. Your provider has the definitive bill.
 
 | Node | API and estimate |
@@ -65,4 +69,4 @@ The hold formulas follow [Fil's pricing tables](../server/models.js) with a larg
 
 ## Verification
 
-Run `python3 tests/graph.py /absolute/path/to/rb` from this directory with Python 3, OpenSSL, FFmpeg, ffprobe and system curl installed. The fixture creates a temporary certificate and project. No trust settings change. It compares quoted templates with captured request bodies and exercises credential scope, attachment upload, rejection, timeout, interrupted submissions, polling and a credential-free download. It also checks denial, replay, changed inputs, take comparison, undo, settlement and recovery after local import failure. Test keys require the prefix `synthetic-`.
+Run `python3 tests/graph.py /absolute/path/to/rb` from this directory with Python 3, OpenSSL, FFmpeg, ffprobe and system curl installed. The fixture creates a temporary certificate and project. No trust settings change. It compares quoted templates with captured request bodies and exercises credential scope, attachment upload, rejection, timeout, interrupted submissions, polling and a credential-free download. It also checks account changes before approval, between submissions and during polling, plus denial, replay, changed inputs, take comparison, undo, settlement and recovery after local import failure. Test keys require the prefix `synthetic-`.
