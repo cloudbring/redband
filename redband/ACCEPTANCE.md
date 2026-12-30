@@ -15,4 +15,12 @@ The Linux input sequence drives the native window and changes the same project t
 
 The Linux timing run showed all 14,400 frames with a peak queue lag of 25.33 ms. Five visible flashes and captured monitor tones differed by 20–34 ms. A busy Mac with a visible window and a dummy audio device dropped seven frames, reported two stalls and reached 82.67 ms queue lag. Neither run reported an audio underrun. One video frame is 41.67 ms. Keep the Mac synchronization gate open. Virtual audio tests do not establish physical speaker latency.
 
-The workflow checks cover a subset of Fil's surfaces. Review the [screen inventory](SCREENS.md) for differences. Personal credentials and paid providers were excluded. The local hold is a quote and cannot guarantee a provider's final bill.
+On the same Mac, setting `SDL_RENDER_DRIVER=software` with dummy audio showed 14,400 frames with no stalls and 40.67 ms peak lag. Repeating the full player test on that machine showed 14,399 frames, one drop, one stall, no underruns and 42.33 ms peak lag. The 20 warm seeks had a 92.30 ms p95. The decoded flash and tone export passed the sample checks. These runs do not establish reliable playback under load.
+
+## Keyboard and large graphs
+
+On the 500-node, 1,000-connection fixture at 35% zoom, an instrumented build called the production key handler with Tab, Shift-Tab and Return. It opened Home, Library, Canvas, Video, Usage, Settings and Agents on both systems. This checks the focus order and action dispatch. It does not establish compatibility with a screen reader.
+
+After the navigation pass, I alternated a four-pixel horizontal pan and timed 64 redraws through presentation, using SDL software rendering at 1280 × 800. The Linux run under Xvfb took 54.54 ms at the median and 63.10 ms at p95, with 195 MiB peak process RSS. The Mac took 33.83 ms at the median and 35.46 ms at p95, with 133 MiB peak process RSS. These redraws exceed the 16.7 ms target. The figures exclude event queue time and separate engine processes.
+
+The workflow checks cover a subset of Fil's surfaces. Review the [screen inventory](SCREENS.md) for differences. Production credentials and paid providers were excluded. A synthetic change of credentials before confirmation, between providers or during polling now stops the request from crossing accounts. The local hold is a quote and cannot guarantee a provider's final bill.

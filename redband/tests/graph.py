@@ -141,6 +141,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return self.respond({"data": [{"b64_json": image}]})
         if self.path == "/v1/images/edits":
             assert data["images"][0]["image_url"] == "data:image/png;base64," + image
+            if self.mode == "malformed":
+                return self.respond(b"credential-changed")
             if self.mode == "error":
                 return self.respond({"error": {"message": marker}})
             if self.mode == "rejected":
@@ -150,6 +152,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     time.sleep(2.5)
                 self.close_connection = True
                 return
+            if self.mode == "rotate":
+                # Simulate changing accounts while the first step is in flight.
+                Path("../google.key").write_text(marker + "-new-account")
             if self.mode == "over":
                 return self.respond({"data": [{"b64_json": image}],
                                      "usage": {"input_tokens_details": {"text_tokens": 60},
@@ -221,6 +226,17 @@ def https(root):
             rb("node.deny", q["id"])
             assert not Fixture.posts
 
+            # A change even on the last uncached step invalidates the whole
+            # quote before the first provider can receive anything.
+            video_key = root / "kling.key"
+            q = rb("node.quote", "v")
+            video_key.write_text(marker + "-new-account")
+            confirm(q, fail=True)
+            assert status(q)["state"] == "credential-changed" and status(q)["reserved"] == 0
+            video_key.write_text(marker)
+            confirm(q, fail=True)
+            assert not Fixture.posts
+
             for mode, expected in [("error", "failed"), ("rejected", "failed"),
                                    ("interrupted", "check-run"), ("timeout", "check-run")]:
                 Fixture.mode = mode
@@ -255,6 +271,13 @@ def https(root):
                     body = body.replace("<base64:" + item["asset"] + ">", base64.b64encode(original).decode())
                 assert json.loads(body) == sent
 
+            # An existing remote task can still bill. Preserve its hold and
+            # send no task ID or request to a replacement account.
+            video_key.write_text(marker + "-new-account")
+            rb("node.poll", q["id"], fail=True)
+            assert status(q)["state"] == "pending" and status(q)["reserved"] == 42
+            assert not Fixture.gets
+            video_key.write_text(marker)
             rb("node.cancel", q["id"])
             assert rb("node.poll", q["id"])["state"] == "cancelled"
             assert not Fixture.gets
@@ -304,10 +327,35 @@ def https(root):
             confirm(q)
             assert status(q)["state"] == "failed" and status(q)["reserved"] == 0
             assert len(Fixture.posts) == 10
+
+            Fixture.mode = "rotate"
+            rb("node.set", "p", "separate run")
+            q = rb("node.quote", "v")
+            confirm(q)
+            receipt = status(q)
+            assert receipt["state"] == "credential-changed" and receipt["done"] == 1
+            assert receipt["settled"] == 4 and receipt["reserved"] == 0
+            assert len(Fixture.posts) == 11 and Fixture.posts[-1] == "/v1/images/edits"
+            confirm(q, fail=True)
+            (root / "google.key").write_text(marker)
+            Fixture.mode = "ok"
+            fresh = rb("node.quote", "v")
+            assert [s["cached"] for s in fresh["steps"]] == [True, False, False]
+            confirm(fresh)
+            assert Fixture.posts[11:] == ["/v1beta/interactions", "/image-to-video/kling-3.0"]
+            rb("node.poll", fresh["id"])
+            assert status(fresh)["state"] == "complete"
+            # A malformed 2xx response cannot prove the request was never sent.
+            Fixture.mode = "malformed"
+            rb("node.set", "p", "ambiguous response")
+            uncertain = rb("node.quote", "a")
+            confirm(uncertain)
+            assert status(uncertain)["state"] == "check-run" and status(uncertain)["reserved"] == 6
             assert not list(Path("jobs").glob("*.request"))
-            for f in Path(".").rglob("*"):
-                if f.is_file():
-                    assert marker.encode() not in f.read_bytes(), f
+            for base in (Path("."), root / ".redband"):
+                for f in base.rglob("*"):
+                    if f.is_file():
+                        assert marker.encode() not in f.read_bytes(), f
         finally:
             server.shutdown()
 

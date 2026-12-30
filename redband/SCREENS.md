@@ -17,6 +17,14 @@ The Fil links identify the source of the layout and interaction being checked. O
 | [Settings](../src/backend/Settings.jsx) · [Usage](../src/backend/UsageSettings.jsx) | Settings lists provider modes. Usage shows requests, estimated or recorded amounts, reservations and job state. Select a target to jump to its node. Refresh to see external jobs. | Local job receipts, `node.status`, `node.poll`, `node.cancel`. A pending offline job can resume after restarting. | Local records cover this project. Check real billing with the provider. |
 | [Agents](../src/backend/AgentsPane.jsx) | Open Settings → Agents and access. Inspect active scopes and recent actions. Confirm revocation with the full grant ID. Escape dismisses without revoking. | Owner-only `grant.list`, `revoke ID`. The desktop never needs an agent token. | Issue new grants through the CLI. Revocation blocks future calls and leaves running work alone. |
 
+## Findings from the desktop review
+
+I compared seven native screens and five compact layouts on Apple Silicon macOS and x86-64 Linux with Fil's source and its published Canvas picture. The two Redband builds use the same placement and commands. The workflow review covered creating a prompt, connecting a generator, choosing a take, placing it in Video, adjusting motion, inspecting the source and exporting a range. The Linux run also exercised pending and conflicting edits in the window. The Mac run used native captures and an engine replay.
+
+- **Canvas** retains the dotted background, ports, wires and bottom tools. Fil keeps more of the prompt, cost and run controls on the card. Redband requires moving between the toolbar, confirmation sheet and Usage. The third card is partly offscreen in the 960-pixel fixture. Fit all brings it back. Plain arrows select the next node, while Shift-arrows move it.
+- **Video** has the closest layout match. For timing a label against speech, the biggest interruptions are preparing a short preview in a separate window and entering keyframes numerically. Continuous playback, a waveform and a visible motion curve would help here.
+- **Home and Library** use familiar navigation and media tiles. Without movie posters it is hard to distinguish similar takes. Settings, Usage and Agents cover local jobs and revocation, with credential setup and grant creation in the CLI.
+
 ## Shortcuts
 
 Use Command on macOS and Control on Linux. Tab and Shift-Tab move keyboard focus. Return activates a focused control. Escape closes a dialog or clears canvas selection.

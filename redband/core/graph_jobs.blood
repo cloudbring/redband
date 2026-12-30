@@ -63,7 +63,17 @@ priv fn step_ready(p: Project, s: Step) -> bool needs { std.sys.Fs } fails { std
     true
 }
 
-priv fn advance(mut p: Project, mut job: Run, confirmed: bool) -> str
+priv fn scoped(q: Plan) -> bool {
+    q.max_cents > 0 && (q.transport == "personal" || q.transport == "loopback")
+}
+
+// The owner-only receipt binds the public quote to the exact credentials
+// observed while planning. Only the receipt digest is saved outside the project.
+priv fn quote_receipt(id: str, accounts: Vec<str>) -> str {
+    digest("redband-quote-v1/$id/${std.json.encode(accounts)}")
+}
+
+priv fn advance(mut p: Project, mut job: Run, confirmed: bool, accounts: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let result = attach(mut p,job)?
     if result != "" && !result.starts_with("{") { return result }
@@ -94,16 +104,21 @@ priv fn advance(mut p: Project, mut job: Run, confirmed: bool) -> str
                     checkpoint(mut job,"stale")?
                     return if dirty { "" } else { "The inputs changed. Get a new quote." }
                 }
-                if job.quote.transport != provider_mode() || !broker_ready(job.quote.transport,step.provider) {
-                    return "Check the provider settings before resuming."
-                }
+                if job.quote.transport != provider_mode() { return "Check the provider settings before resuming." }
+                let approved = if job.done < accounts.len() { accounts[job.done].clone() } else { "" }
                 // Never submit twice. An interrupted POST remains in check-run.
                 if !polling { checkpoint(mut job,"check-run")? }
                 let billed: u64 = 0
-                let state = dispatch_provider(p,step,mut job.task,polling,mut billed) ?? "check-run"
-                if state == "pending" && !polling && job.quote.transport == "personal" {
+                let state = dispatch_provider(p,step,approved,mut job.task,polling,mut billed) ?? "check-run"
+                if state == "credential-changed" {
+                    if polling { return "Restore the original provider credential to check this pending job." }
+                    job.reserved = 0
+                    checkpoint(mut job,state)?
+                    return if dirty { "" } else { "The provider credential changed. Get a fresh quote." }
+                }
+                if state == "pending" && !polling && scoped(job.quote) {
                     let ep = endpoint() ?? { return "Cannot save a private job receipt. Check the provider before continuing." }
-                    std.sys.Fs.write_durable("${ep.dir}/pending-${job.quote.id}",digest(job.task),.Stable)?
+                    std.sys.Fs.write_durable("${ep.dir}/pending-${job.quote.id}",digest("${job.task}/$approved"),.Stable)?
                 }
                 if state != "ready" {
                     if state == "failed" { job.reserved = 0 }
@@ -150,15 +165,16 @@ pub fn graph(mut p: Project, a: Vec<str>) -> str
     fails { std.sys.IoError, std.Malformed } {
     if a.len() < 2 || !valid(a[1]) { return "Check the node or job ID." }
     let op = a[0]
+    let accounts: Vec<str> = []
     if op == "node.quote" && (a.len() == 2 || (a.len() == 3 && a[2] == "new")) {
         let bytes = std.sys.Random.bytes(16) ?? { return "Cannot generate an intent ID." }
         let intent = std.enc.base64_str(bytes,.UrlNoPad)
-        let q = plan(p,a[1],a.len() == 3,intent,std.sys.Clock.wall().ns+300000000000)?
+        let q = plan(p,a[1],a.len() == 3,intent,std.sys.Clock.wall().ns+300000000000,mut accounts)?
         if q.error != "" { return q.error.clone() }
         std.sys.Fs.make_dir_all("jobs")?
-        if q.transport == "personal" && q.max_cents > 0 {
+        if scoped(q) {
             let ep = endpoint()?
-            std.sys.Fs.write_durable("${ep.dir}/quote-${q.id}",q.id,.Stable)?
+            std.sys.Fs.write_durable("${ep.dir}/quote-${q.id}",quote_receipt(q.id,accounts),.Stable)?
         }
         let job = Run {quote:q.clone()}
         checkpoint(mut job,"quoted")?
@@ -182,26 +198,30 @@ pub fn graph(mut p: Project, a: Vec<str>) -> str
         }
         if (!personal && a.len() != 3) || number(a[2]) != q.max_cents { return "Confirm the exact quoted hold in cents." }
         if expired(q.expires_ns,std.sys.Clock.wall().ns) { return "This quote expired. Ask for a new quote." }
-        let current = plan(p,q.target,q.fresh,q.intent,q.expires_ns)?
+        let current = plan(p,q.target,q.fresh,q.intent,q.expires_ns,mut accounts)?
         if current.id != a[1] { return "The plan changed. Ask for a new quote." }
         for step in current.steps {
             if step.missing_key { return "Set up the selected provider credential before generating." }
         }
         // Re-check after loading references and any credential store prompts.
         if expired(q.expires_ns,std.sys.Clock.wall().ns) { return "This quote expired. Ask for a new quote." }
-        if personal {
+        if scoped(q) {
             let ep = endpoint()?
             let path = "${ep.dir}/quote-${a[1]}"
-            if (std.sys.Fs.read_text(path) ?? "") != a[1] { return "Request a fresh local quote." }
+            let receipt = std.sys.Fs.read_text(path) ?? { return "Request a fresh local quote." }
             std.sys.Fs.remove(path)?
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ep.dir))?
+            if receipt != quote_receipt(a[1],accounts) {
+                checkpoint(mut job,"credential-changed")?
+                return "The provider credential changed. Get a fresh quote."
+            }
         }
         job.reserved = q.max_cents
         checkpoint(mut job,"accepted")?
-        return advance(mut p,mut job,true)?
+        return advance(mut p,mut job,true,accounts)?
     }
     if (op == "node.deny" || op == "node.cancel") && job.state == "quoted" {
-        if q.transport == "personal" {
+        if scoped(q) {
             let ep = endpoint()?
             std.sys.Fs.remove("${ep.dir}/quote-${a[1]}") ?? ()
         }
@@ -236,12 +256,16 @@ pub fn graph(mut p: Project, a: Vec<str>) -> str
         job.state = "pending"
     }
     if op == "node.poll" || op == "node.reconcile" {
-        if q.transport == "personal" && job.state == "pending" {
+        if scoped(q) && job.state == "pending" {
+            if job.done >= q.steps.len() || q.transport != provider_mode() { return "Check the provider settings before resuming." }
             let ep = endpoint()?
-            let receipt = std.sys.Fs.read_text("${ep.dir}/pending-${a[1]}") ?? ""
-            if receipt != digest(job.task) { return "This job has no local submission receipt." }
+            let receipt = std.sys.Fs.read_text("${ep.dir}/pending-${a[1]}") ?? { return "This job has no local submission receipt." }
+            let key = account_binding(q.transport,q.steps[job.done])
+            if key == "" || receipt != digest("${job.task}/$key") { return "Restore the original provider credential to check this pending job." }
+            accounts = Vec.filled<str>(job.done,"")
+            accounts.push(move key)
         }
-        if job.state == "pending" || job.state == "received" || job.state == "accepted" { return advance(mut p,mut job,false)? }
+        if job.state == "pending" || job.state == "received" || job.state == "accepted" { return advance(mut p,mut job,false,accounts)? }
         return attach(mut p,job)?
     }
     "Check the job state before continuing."
